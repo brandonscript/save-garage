@@ -2235,7 +2235,7 @@ button.w3e-wpic { cursor: pointer; }
   color: #16212e; font: 700 .9375rem/1 var(--sg-font-mono); }
 .ga-plate-pv .c { display: inline-block; width: .72rem; height: 1.2rem; line-height: 1.2rem; text-align: center; }
 .ga-plate-pv .em { position: relative; display: inline-flex; }
-.ga-plate-pv .em .c { color: #6c6658; }
+.ga-plate-help { flex-basis: 100%; color: var(--sg-text-2); font-size: var(--sg-text-label); }
 .ga-plate-pv .seal { position: absolute; inset: .04rem .1rem; opacity: .92; }
 /* a car to add: Plate above, as the Spot and Record lists have it */
 .ga-pplate { display: grid; gap: .2rem; align-items: start; }
