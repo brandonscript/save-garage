@@ -15060,7 +15060,8 @@
       gcard('', '<span>All garages</span>', `<span>${esc(`${nf.format((G.vehicles || []).length)} vehicles`)}</span>`, ic('grid'), waitTag(allWait)),
       ...groups.map(grp => {
         const used = grp.allSpots.filter(o => o.car).length, tot = grp.allSpots.length, free = tot - used;
-        const first = grp.allSpots.find(o => o.car?.v)?.car.v;
+        const parked = grp.allSpots.map(o => o.car?.v).filter(Boolean);
+        const occupants = parked.length > 1 ? `<span class="ga3-gcard-sub" data-no-i18n>${parked.map(v => esc(v.label || X.byId.get(v.model)?.label || v.model)).join(', ')}</span>` : '';
         const wait = grp.allSpots.filter(o => ga3SpotWaiting(s.file, o)).length;
         const sub = grp.head.kind === 'impound' ? `<span>${esc(`${nf.format(used)} cars`)}</span>`
           : !tot ? '<span>No spots</span>' : free ? `<span>${esc(`${nf.format(free)} of ${nf.format(tot)} free`)}</span>` : '<span>Full</span>';
@@ -15068,7 +15069,7 @@
         const kind = GA_KIND[grp.head.kind] && grp.head.kind !== 'impound' ? `<span> · </span><span>${GA_KIND[grp.head.kind]}</span>` : '';
         const pct = tot ? Math.round(100 * used / tot) : 0;
         const meter = tot && grp.head.kind !== 'impound' ? `<span class="ga-bar ga3-gcard-bar" aria-hidden="true"><span class="${free ? 'is-cool' : 'is-warn'}" style="width:${pct}%"></span></span>` : '';
-        return gcard(grp.pid, `${gaPropIn(grp.head.prop)}${!grp.main ? '<span> · </span><span>Parking</span>' : ''}`, sub + kind, thumb(first), meter + waitTag(wait) + (grp.planned ? '<span class="ga3-wait">Will be given</span>' : ''), grp.planned ? ' is-new' : '');
+        return gcard(grp.pid, `${gaPropIn(grp.head.prop)}${!grp.main ? '<span> · </span><span>Parking</span>' : ''}`, sub + kind, thumb(parked[0]), occupants + meter + waitTag(wait) + (grp.planned ? '<span class="ga3-wait">Will be given</span>' : ''), grp.planned ? ' is-new' : '');
       }),
       looseCount ? gcard('__loose', '<span>Not in a garage</span>', `<span>${esc(`${nf.format(looseCount)} vehicles`)}</span>`, ic('phone'),
         waitTag(loose.filter(v => g.remove[gaLooseId(v)]).length + edLoose.length)) : '',
@@ -30671,6 +30672,17 @@
     }
     if (el.dataset.gaMineQ !== undefined) {
       S.ga.mineQ = el.value;
+      if (el.value.trim()) {
+        S.ga.looseFilter = '';
+        if (S.ga.garageKey) {
+          S.ga.garageKey = '';
+          for (const button of main.querySelectorAll('[data-act="ga-gfilter"]')) {
+            const selected = button.dataset.key === '';
+            button.classList.toggle('is-on', selected);
+            button.setAttribute('aria-pressed', String(selected));
+          }
+        }
+      }
       clearTimeout(S.gaMT);
       S.gaMT = setTimeout(() => { const m = $('#ga-mine-body'), s = slotOf(S.slot); if (m && s && S.garage[s.file]) m.innerHTML = gaMineBody(s, gaPlan(s.file)); }, 120);
     }

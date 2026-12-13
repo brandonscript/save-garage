@@ -5316,6 +5316,13 @@ button.gg3-sw.gg3-hit, li.gg3-sw.gg3-hit .gg3-chip { outline: 2px dotted var(--s
   .ga-tabs:not(.wd-tabs):has(> .ga-tab:nth-child(9):last-child) > .ga-tab:nth-child(n+6) { grid-column: span 5; }
 }
 
+.ga-subtabs .ga-tab { justify-content: flex-start; }
+.ga-subtabs .ga-tab-lbl { text-align: start; overflow-wrap: normal; hyphens: manual; }
+.ga-subtabs .ga-tab-n { margin-inline-start: auto; white-space: nowrap; }
+@media (max-width: 22rem) {
+  .ga-tabs.ga-subtabs { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ==== mp3: Teleport, places on the map (1.53.0): GTAVIMap's places over the map (ui/teleport-places.js), the dark map,
    the layer list, the search and the card of the place picked with its one button, Teleport here ==== */
 .mp3-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
