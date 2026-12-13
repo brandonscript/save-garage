@@ -2151,12 +2151,18 @@ button.w3e-wpic { cursor: pointer; }
   border-radius: var(--sg-radius-md); background: var(--sg-surface-1); border: 1px solid var(--sg-line-1);
   transition: border-color var(--sg-dur-fast), background-color var(--sg-dur-fast), transform var(--sg-dur-fast);
 }
-.ga-prop-card label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .65rem; align-items: start; padding: .8rem .9rem; cursor: pointer; height: 100%; }
+.ga-prop-card label { display: grid; align-content: start; grid-template-columns: auto minmax(0, 1fr); gap: .35rem .65rem; align-items: start; padding: .8rem .9rem; cursor: pointer; height: 100%; }
+.ga-crosstown { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .55rem .65rem; align-content: start; padding: .8rem .9rem; }
+.ga-prop-card.ga-crosstown label { grid-column: 1 / -1; grid-template-columns: subgrid; padding: 0; height: auto; }
+.ga-repair-action { position: relative; grid-column: 2; justify-self: start; max-width: 100%; }
+.ga-repair-tip { display: none; position: absolute; z-index: 5; inset-inline-start: 0; bottom: 100%; width: 13rem; max-width: 65vw; padding: .55rem .7rem; border: 1px solid var(--sg-line-1); border-radius: var(--sg-radius-md); background: var(--sg-surface-1); color: var(--sg-text-1); font-size: var(--sg-text-label); }
+.ga-repair-action:hover .ga-repair-tip, .ga-repair-action:focus-within .ga-repair-tip { display: block; }
 .ga-prop-card.owned label { cursor: default; }
 .ga-prop-card input[type="checkbox"] { margin-top: .2rem; }
 .ga-prop-card .txt { display: grid; gap: .18rem; min-width: 0; }
 .ga-prop-card .nm { font-weight: 680; color: var(--sg-text-1); overflow-wrap: anywhere; }
 .ga-prop-card .sub { font-size: var(--sg-text-label); color: var(--sg-text-3); }
+.ga-prop-card #ga-crosstown-help { grid-column: 2; }
 .ga-prop-card .tags { grid-column: 2; display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .2rem; }
 .ga-prop-card.on { border-color: rgb(251 210 107 / .55); background: linear-gradient(180deg, rgb(251 210 107 / .08), transparent), var(--sg-surface-1); }
 .ga-prop-card.owned { border-color: rgb(53 194 109 / .3); background: linear-gradient(180deg, rgb(53 194 109 / .05), transparent), var(--sg-surface-1); }

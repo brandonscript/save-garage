@@ -13457,6 +13457,16 @@
     if ((Object.keys(g.trunks || {}).length || Object.values(g.add || {}).some(a => a?.trunkEdit)) && gaTrunk16Staged(file).length) return true;
     return Object.keys(g.give).some(pid => GA_EXP.has(X.props.get(pid)?.kind));
   }
+  // Estimated from saved garage records; the shop calculates its count in-game.
+  function gaRegistrationEstimate(G) {
+    const indoor = (G.spots || []).filter(spot => !spot.ambient);
+    const personal = (G.vehicles || []).filter(car => !car.spotId && (car.owner === 'jason' || car.owner === 'lucia'));
+    // The shop list includes outdoor parking and omits the separate edition-car records.
+    const parked = (G.vehicles || []).filter(car => car.where === 'garage');
+    const used = parked.length + personal.length;
+    const limit = indoor.length + 1;
+    return {used, limit};
+  }
   const gaCap = garage => Number(String(garage || '').slice(-1)) || 1;
   // garage_0N's spots in the order garage.py fills them: a garage_02 from spot 1, as the game parks
   const gaSpotOrder = x => x.cap === 2 && !x.ambient ? [1, 0] : [...Array(x.cap).keys()];
@@ -14541,7 +14551,7 @@
       : sub === 'police' ? gaPolice(s, plan)
       : sub === 'merge' ? mmEditor(s, plan)                // EXPCODES' FORK: Car Editor Studio (ST.on), else Merge Cars' Workbench
       : sub === 'special' ? gaEditions(s, plan) + gaStandouts(s, plan) + gaSpecials(s, plan, true)
-      : sub === 'props' ? gaProperties(s)
+      : sub === 'props' ? gaProperties(s, plan)
       : gaGarages(s, plan) + gaNumberClash(s) + gaTracker(s);
     // the Experimental switch (1.51.0: at the top of the tab, where it is seen; Garages and properties points here)
     // 1.60.0 (Discord, _sandyyshores_: "it's hard to tell if the Experimental switch is on"): it says On or Off beside it
@@ -14564,7 +14574,7 @@
     const polPicks = Object.values(g.add).filter(a => a.police).length;
     const edSpecCount = (G.editionCars || []).length + (G.special || []).length + (G.standouts || []).length;
     const normProps = (G.properties || []).filter(p => !GA_EXP.has(p.kind));
-    const ownedProps = normProps.filter(p => p.owned || g.give[p.id]).length;
+    const ownedProps = normProps.filter(p => p.owned || plan.gives.includes(p.id)).length;
     const addPicks = Object.values(g.add).filter(a => !a.edition && !a.police && !a.standout && !X.byId.get(a.model)?.special).length;
     const specPicks = Object.values(g.add).filter(a => a.edition || a.standout || X.byId.get(a.model)?.special).length;
     const mineStaged = Object.keys(g.remove || {}).length + Object.keys(g.replace || {}).length
@@ -22888,8 +22898,12 @@
   }
   // the garages and properties to give: the 17 garages and 3 edition garages; behind Experimental the story safehouses,
   // the property with no garage, the impound lots and the two garages never on sale
-  function gaProperties(s) {
+  function gaProperties(s, plan) {
     const G = S.garage[s.file], X = gaIndex(G), g = gaDraft(s.file), exp = gaExpOn(s.file);
+    const elegy = (G.editionCars || []).find(e => e.garage === 'a5e222d4');
+    const registration = gaRegistrationEstimate(G);
+    const bundled = elegy && g.add['e:' + elegy.model]?.record === 'donor';
+    const picked = p => g.give[p.id] || (bundled && p.id === elegy.garage);
     const spotsText = p => {
       const main = (p.garages || []).filter(x => !x.ambient).reduce((a, x) => a + gaCap(x.garage), 0), park = (p.garages || []).filter(x => x.ambient).reduce((a, x) => a + gaCap(x.garage), 0);
       if (p.kind === 'impound') return '';
@@ -22897,18 +22911,34 @@
       return [main ? `<span>${main === 1 ? '1 spot' : `${main} spots`}</span>` : '', park ? `<span>${esc(`Parking for ${park}`)}</span>` : ''].filter(Boolean).join('<span aria-hidden="true"> · </span>');
     };
     const item = p => {
-      const on = !!g.give[p.id], chips = [p.owned ? (g.unown?.[p.id] ? '<span class="wd-tag ga-tag--picked">Will be removed</span>' : '<span class="wd-tag ga-tag--owned">Owned</span>') : on ? '<span class="wd-tag ga-tag--picked">Will be given</span>' : '',
+      const crosstown = elegy && p.id === elegy.garage;
+      const pair = crosstown && !p.owned && !elegy.owned;
+      const repair = crosstown && p.owned && !elegy.owned;
+      const on = !!picked(p);
+      const why = (pair || repair) && !on && (!exp ? 'Turn on Experimental to add the Elegy.'
+        : g.add['e:' + elegy.model] ? 'Undo the pending delivery in Edition cars first.'
+        : plan.edBlocked[elegy.model] || plan.spots.get(elegy.garage + ':0')?.car || plan.spots.get(elegy.garage + ':ambient:0')?.car ? 'The Elegy needs spot 1 free.'
+        : !elegy.donor ? 'This save has no vehicle record available for the Elegy.'
+        : gaVehicles(s.file, plan) >= (G.maxVehicles || 40) ? 'The vehicle list is full.' : '');
+      const claimHelp = 'This reserves spot 1. To get the Venturas BLVD Elegy, claim it in GTA+ in the game.';
+      const repairTip = [why || (bundled ? 'Undo removes this edit.' : ''), claimHelp,
+        `Estimated Pay ’n’ Spray count: ${registration.used}/${registration.limit}.`].filter(Boolean).join(' ');
+      const repairButton = repair ? `<span class="ga-repair-action" ${why ? 'tabindex="0" aria-describedby="ga-repair-tip"' : ''}>
+        <button type="button" class="btn small" data-act="${bundled ? 'ga-ed-undo' : 'ga-ed'}" data-id="${esc(elegy.model)}" data-value="donor" aria-describedby="ga-repair-tip" ${why ? 'disabled' : ''}>${bundled ? 'Undo Elegy repair' : 'Repair missing Elegy'}</button>
+        <span class="ga-repair-tip" role="tooltip" id="ga-repair-tip">${esc(repairTip)}</span></span>` : '';
+      const note = pair ? `<span class="sub" id="ga-crosstown-help">Save edits to add the garage. ${claimHelp}${why ? ' ' + why : ''}</span>` : '';
+      const chips = [p.owned ? (g.unown?.[p.id] ? '<span class="wd-tag ga-tag--picked">Will be removed</span>' : '<span class="wd-tag ga-tag--owned">Owned</span>') : on ? '<span class="wd-tag ga-tag--picked">Will be given</span>' : '',
         p.kind !== 'garage' ? `<span class="wd-tag${GA_EXP.has(p.kind) ? ' ga-tag--exp' : ''}">${GA_KIND[p.kind]}</span>` : '',
         X.editionOf[p.id] ? `<span class="wd-tag wd-tag--edition" data-no-i18n>${esc(X.editionOf[p.id])}</span>` : '',
         p.storyGiven ? '<span class="wd-tag">Given by the story</span>' : '', p.layout === 'mega' ? '<span class="wd-tag wd-tag--edited">Edited saves only</span>' : ''].filter(Boolean).join('');
-      return `<li class="ga-prop-card${on ? ' on' : ''}${p.owned ? ' owned' : ''}"><label><input type="checkbox" id="ga-give-${esc(p.id)}" data-ga-give="${esc(p.id)}" ${p.owned || on ? 'checked' : ''} ${p.owned ? 'disabled' : ''}>
-        <span class="txt">${gaPropTitle(p)}<span class="sub">${spotsText(p)}</span></span>${chips ? `<span class="tags">${chips}</span>` : ''}</label></li>`;
+      return `<li class="ga-prop-card${crosstown ? ' ga-crosstown' : ''}${on ? ' on' : ''}${p.owned ? ' owned' : ''}"><label><input type="checkbox" id="ga-give-${esc(p.id)}" ${pair ? `data-ga-elegy="${esc(elegy.model)}"` : `data-ga-give="${esc(p.id)}"`} ${pair ? 'aria-describedby="ga-crosstown-help"' : ''} ${p.owned || on ? 'checked' : ''} ${p.owned || why ? 'disabled' : ''}>
+        <span class="txt">${gaPropTitle(p)}<span class="sub">${spotsText(p)}</span></span>${chips ? `<span class="tags">${chips}</span>` : ''}${note}</label>${repairButton}</li>`;
     };
     const normal = G.properties.filter(p => !GA_EXP.has(p.kind)), more = G.properties.filter(p => GA_EXP.has(p.kind));
     const rank = p => (p.kind === 'edition' ? 1 : 0);
     const pf = ['all', 'owned', 'available'].includes(S.ga.propFilter) ? S.ga.propFilter : 'all';
-    const ownedN = normal.filter(p => p.owned || g.give[p.id]).length, availN = normal.length - ownedN;
-    const shownNormal = [...normal].sort((a, b) => rank(a) - rank(b)).filter(p => pf === 'all' || S.ga.propStay?.has(p.id) || (pf === 'owned' ? (p.owned || g.give[p.id]) : !(p.owned || g.give[p.id])));
+    const ownedN = normal.filter(p => p.owned || picked(p)).length, availN = normal.length - ownedN;
+    const shownNormal = [...normal].sort((a, b) => rank(a) - rank(b)).filter(p => pf === 'all' || S.ga.propStay?.has(p.id) || (pf === 'owned' ? (p.owned || picked(p)) : !(p.owned || picked(p))));
     const pfBar = `<div class="ga-prop-filters" role="group" aria-label="Filter properties">
       ${[['all', 'All', normal.length], ['available', 'Available', availN], ['owned', 'Owned', ownedN]].map(([k, lab, cnt]) => `
         <button type="button" class="ga-pill small${pf === k ? ' is-on' : ''}" data-act="ga-pfilter" data-filter="${k}" aria-pressed="${pf === k}"><span>${lab}</span><span class="n" data-no-i18n>${nf.format(cnt)}</span></button>`).join('')}</div>`;
@@ -22970,6 +23000,15 @@
     } else if (d.gaPolice !== undefined) {
       const a = g.add[d.gaPolice];
       if (a) { if (el.value === 'police') { a.police = true; a.record = 'donor'; } else delete a.police; }   // a police look is its record
+    } else if (d.gaElegy !== undefined) {
+      if (['owned', 'available'].includes(S.ga.propFilter)) (S.ga.propStay ||= new Set()).add('a5e222d4');
+      const model = d.gaElegy;
+      if (el.checked) gaPut(g, {model, edition: true, record: 'donor'});
+      else {
+        delete g.add['e:' + model];
+        delete g.give.a5e222d4;
+      }
+      gaTidy(s.file);
     } else if (d.gaGive !== undefined) {
       // a property ticked under Available or Owned stays in that list until the filter changes, so the rows don't
       // move under the pointer while ticking (1.60.0, _sandyyshores_)
@@ -30841,7 +30880,7 @@
         || el.dataset.geSirenLights !== undefined || el.dataset.geSirenSound !== undefined) geSelect(el);
     if (el.dataset.pmDonor !== undefined || el.dataset.pmSlot !== undefined || el.dataset.pmKit !== undefined) pmSelect(el);   // EXPCODES' FORK: PART MERGE
     if (el.dataset.gaTrSize !== undefined || el.dataset.gaTrCqty !== undefined || el.dataset.gaTrCval !== undefined || el.dataset.gaTrSqty !== undefined) gaTrunkChange(el);
-    if (el.dataset.gaSpot !== undefined || el.dataset.gaRecord !== undefined || el.dataset.gaPolice !== undefined || el.dataset.gaGive !== undefined || el.dataset.gaExp !== undefined
+    if (el.dataset.gaSpot !== undefined || el.dataset.gaRecord !== undefined || el.dataset.gaPolice !== undefined || el.dataset.gaElegy !== undefined || el.dataset.gaGive !== undefined || el.dataset.gaExp !== undefined
         || el.dataset.gaSeen !== undefined || el.dataset.gaUp !== undefined || el.dataset.gaCond !== undefined || el.dataset.gaTracker !== undefined || el.dataset.gaSirenBar !== undefined || el.dataset.gaSirenLivery !== undefined
         || el.dataset.gaSirenLights !== undefined || el.dataset.gaSirenSound !== undefined || el.dataset.gaOwner !== undefined || el.dataset.gaPickOwner !== undefined
         || el.dataset.gaCall !== undefined || el.dataset.gaCallSlot !== undefined || el.dataset.gaArmed !== undefined || el.dataset.gaMove !== undefined || el.dataset.gaPspec !== undefined
