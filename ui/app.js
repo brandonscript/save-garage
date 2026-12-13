@@ -15344,7 +15344,9 @@
     const p = String(plate || '').padEnd(GA_LEN), h = gaParsePlate(String(plate || ''));
     return p.length === GA_LEN && !h.error && gaLay(h.l, h.r) === p ? {l: h.l, r: h.r} : null;
   }
-  // the plate as the game lays it out, with the seal shown only when its cells are blank
+  // the plate as the game lays it out: its 8 positions, the state emblem over the 4th and 5th (a character there is
+  // under it, as 1.37.0's NZTEST1 was on the PS5)
+  // Keep occupied cells legible in the editor preview.
   function gaPlatePic(p8) {
     const c = [...String(p8).padEnd(8).slice(0, 8)], cell = ch => `<span class="c">${ch === ' ' ? '' : esc(ch)}</span>`;
     return `${c.slice(0, 3).map(cell).join('')}<span class="em">${cell(c[3])}${cell(c[4])}${c[3] === ' ' && c[4] === ' ' ? '<span class="seal" aria-hidden="true"></span>' : ''}</span>${c.slice(5).map(cell).join('')}`;
@@ -15360,7 +15362,7 @@
     return `<div class="ga-plate${o.pick ? ' ga-pplate' : ''}" role="group" aria-labelledby="${id}-lbl"><span class="ga-plate-lbl" id="${id}-lbl">Plate</span>
         <span class="ga-plate-row"><span class="ga-plate-in" dir="ltr">${half('l', l, 'Left of the state emblem', hold.slice(0, GA_HALF))}<span class="ga-plate-gap" aria-hidden="true"></span>${half('r', r, 'Right of the state emblem', hold.slice(GA_HALF + GA_GAP).trim())}</span>
         <span class="ga-plate-pv" id="${id}-pv" data-no-i18n dir="ltr" title="${esc(T(o.pick ? 'As written into the car record' : 'Plate preview'))}">${gaPlatePic(pic)}</span></span>
-        <small class="ga-plate-help" id="${id}-help">Use up to 3 letters or numbers on each side (FST + LNE). For a 7–8 character plate, paste the whole word into either box, or split it like FIR + EBIRD. A full-width plate reads as one word, like VBFIGHTR.</small></div>`;
+        <small class="ga-plate-help" id="${id}-help">Use up to 3 letters or numbers on each side (FST + LNE). For a 7–8 character plate, paste the whole word into either box, or split it like FIR + EBIRD. The preview shows all 8 positions, as in VBFIGHTR.</small></div>`;
   }
   const gaPlateErr = id => `<span class="ga-plate-err" id="${id}" role="status" hidden></span>`;
   // a car whose record holds no plate (garage.py plateState): the game's placeholder, or no record yet (1.51.0, NeoK182:
