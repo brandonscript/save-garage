@@ -15090,7 +15090,7 @@
         waitTag(loose.filter(v => g.remove[gaLooseId(v)]).length + edLoose.length)) : '',
     ].filter(Boolean).join('');
     return `<div class="group ga-own"><div class="section-head"><h3>Your garages</h3>${riskTag('tested')}
-        <p id="ga-plate-help">Select Edit plate on a car to enter a custom plate. That panel also lists the available upgrades and replacement options. Remove takes the car out of the save. Move or swap works only within the same garage. To transfer a parked car between garages, move it in the game.</p></div>
+        <p id="ga-plate-help">Select Change this car to see its plate, upgrades, and replacement options. Remove takes the car out of the save. Move or swap works only within the same garage. To transfer a parked car between garages, move it in the game.</p></div>
       <p class="note">${esc(T(GA_TAG_NOTE))}</p>
       ${gaBulkPlates(s)}
       ${gaBuildPresets(s)}
