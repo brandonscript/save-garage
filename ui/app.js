@@ -14940,7 +14940,7 @@
   // when the edit is saved
   const GA_REPL_LATER = 'The new car can be upgraded, and changed in the Car Editor Studio, once it is in your save. Save edits first: Save Garage writes those changes into the car’s record, which the new car only gets when it is saved.';
   // the controls of a car parked in a garage spot. 1.53.0: the card has one main button, Change this car (the old
-  // Customize), which opens the car's panel; Mod shop, Remove tracker, Replace and Remove are in that panel
+  // Customize), which opens the car's panel; Mod shop, tracker removal, and Replace are in that panel
   // (ga3MoreActs). A car taken out or replaced keeps its Keep this car on the card
   function gaCarActions(file, v, o, sid) {
     const g = gaDraft(file), spot = esc(o.id);
@@ -14955,25 +14955,41 @@
     const staged = ga3CarCount(file, v);
     const replacing = S.ga.replaceFor && S.ga.replaceFor.file === file && S.ga.replaceFor.spot === o.id;
     return `<div class="ga-car-acts ga3-acts"><button class="btn ga-cust-btn${open ? ' is-open' : ''}${staged ? ' has-edits' : ''}${canCustom ? '' : ' is-few'}" data-act="ga-customize" data-spot="${spot}" aria-expanded="${open}" aria-controls="${sid}-mod" aria-describedby="${sid}-n">${ic(open ? 'check' : 'gauge')}${open ? 'Done' : 'Change this car'}${staged ? `<span class="ga-cust-n" title="${esc(T('Changes waiting'))}">${staged}</span>` : ''}</button>
+      <button class="btn small ga-danger" data-act="ga-rmcar" data-spot="${spot}" data-ident="${esc(v.key || o.id)}" aria-describedby="${sid}-n" title="${esc(T('Remove this car from the save'))}">${ic('trash')}Remove</button>
+      ${gaMoveAction(file, v, o.id, sid)}
       ${replacing ? `<span class="ga-flag new">${esc(T('Choosing…'))}</span>` : ''}</div>`;
   }
-  // the panel's other actions for a parked car: Mod shop, Remove tracker, Move, Replace and Remove
+  // the panel's other actions for a parked car: Mod shop, tracker removal, and Replace
   function ga3MoreActs(file, v, o, sid) {
     const g = gaDraft(file), ident = v.key || o.id, spot = esc(o.id);
     const replacing = S.ga.replaceFor && S.ga.replaceFor.file === file && S.ga.replaceFor.spot === o.id;
     const canReplace = v.where === 'garage';
     // the tracker removal of this car (garage.py REMOVE TRACKER): only where read() offers it
-    // Move (garage.py MOVING CARS): with Experimental on, for a car read() says can move
-    const moveOk = !!(v.moveEdit && gaMoveKey(v) && gaExpOn(file)), moveOpen = moveOk && (S.ga.moveFor === `${file}:${o.id}` || !!gaMoveOf(file, v));
-    const moveBtn = moveOk ? `<button class="btn small ga-move${moveOpen ? ' is-on' : ''}" data-act="ga-move" data-spot="${spot}" aria-expanded="${moveOpen}" aria-controls="${sid}-move" aria-describedby="${sid}-n">${ic('pin')}Move</button>` : '';
     const trackBtn = gaTrackerCan(file, v)
       ? `<button class="btn small ga-untrack${g.untrack[v.key] ? ' is-on' : ''}" data-act="ga-untrack" data-key="${esc(v.key)}" aria-pressed="${!!g.untrack[v.key]}" aria-describedby="${sid}-n">${ic('restore')}${g.untrack[v.key] ? 'Keep the tracker' : 'Remove tracker'}</button>`
       : '';
     return `<div class="ga-mod-sec ga3-more"><div class="ga-mod-sec-head"><span class="ga-mod-sec-title">More for this car</span></div>
       <div class="ga-car-acts">${v.key ? geBtn('v:' + v.key, v.label) : ''}${v.shareable && v.key ? vshMenu(v.key, v.label) : ''}${trackBtn}
       ${canReplace ? `<button class="btn small ga-repl${replacing ? ' is-on' : ''}" data-act="ga-replace" data-spot="${spot}" data-ident="${esc(ident)}" aria-pressed="${!!replacing}" aria-describedby="${sid}-n">${ic('refresh')}${replacing ? 'Choosing…' : 'Replace'}</button>` : ''}
-      ${moveBtn}<button class="btn small ga-danger" data-act="ga-rmcar" data-spot="${spot}" data-ident="${esc(ident)}" aria-describedby="${sid}-n">${ic('trash')}Remove</button></div>
-      <p class="ga-mod-note">${esc(T('Replace swaps this car for another one in the same spot. Remove takes it out of the save.'))}</p>${moveOpen ? gaMoveCtl(file, v, sid) : ''}</div>`;
+      </div></div>`;
+  }
+  const GA_MOVE_WHY = {
+    one_spot: 'This garage has only one spot.',
+    story_parking: 'This car is in outside parking.',
+    not_parked: 'This car is outside an indoor garage spot.',
+    car_out: 'The save marks this car as out of its garage or at a shop.',
+    called_car: 'The editor cannot move this type of vehicle.',
+  };
+  function gaMoveAction(file, v, spot, sid) {
+    const key = gaMoveKey(v);
+    const open = S.ga.moveFor === `${file}:${spot}` || !!gaMoveOf(file, v);
+    const reason = !v.moveEdit || !key ? GA_MOVE_WHY[v.moveWhy] || 'This car cannot be moved.'
+      : !gaExpOn(file) ? 'Turn on Experimental to move or swap cars within this garage.'
+      : !gaMoveOf(file, v) && !gaMoveSim(file, key).dests(v).length ? 'No other spot in this garage can take this car.' : '';
+    if (reason) return `<button class="btn small" disabled aria-describedby="${sid}-move-note" title="${esc(T(reason))}">${ic('pin')}Move or swap</button>
+      <small class="ga-mod-note" id="${sid}-move-note">${esc(T(reason))}</small>`;
+    return `<button class="btn small ga-move" data-act="ga-move" data-spot="${esc(spot)}" aria-expanded="${open}" aria-controls="${sid}-move">${ic('pin')}Move or swap</button>
+      ${open ? gaMoveCtl(file, v, sid) : ''}`;
   }
   // where a parked car can go (garage.py MOVING CARS): the other indoor spots of its own garage, saying which are
   // empty and which car would swap with it; Don't move it takes the move back
@@ -15074,7 +15090,7 @@
         waitTag(loose.filter(v => g.remove[gaLooseId(v)]).length + edLoose.length)) : '',
     ].filter(Boolean).join('');
     return `<div class="group ga-own"><div class="section-head"><h3>Your garages</h3>${riskTag('tested')}
-        <p id="ga-plate-help">Select Change this car to change a parked car’s plate or add Turbo, Transmission and Nitrous, tested on a PS5. A plate takes up to 3 letters or numbers on each side of the state emblem. New body parts and liveries are in the Car Editor Studio.</p></div>
+        <p id="ga-plate-help">Select Edit plate on a car to enter a custom plate. That panel also lists the available upgrades and replacement options. Remove takes the car out of the save. Move or swap works only within the same garage. To transfer a parked car between garages, move it in the game.</p></div>
       <p class="note">${esc(T(GA_TAG_NOTE))}</p>
       ${gaBulkPlates(s)}
       ${gaBuildPresets(s)}
@@ -15181,7 +15197,7 @@
         const cars = items.filter(h => !h.includes('ga3-free')), frees = items.filter(h => h.includes('ga3-free'));
         const freeN = spots.filter(o => !o.car).length, locked = x.ambient && !exp && freeN && !qWords.length;
         const full = !freeN && spots.length && x.kind !== 'impound' && !qWords.length
-          ? `<p class="ga3-full">${ic('info')}<span><span>${esc(T('This garage is full.'))}</span> <span>${esc(T('To add a car here, remove or replace one of its cars first.'))}</span></span></p>` : '';
+          ? `<p class="ga3-full">${ic('info')}<span><span>${esc(T('This garage is full.'))}</span> <span>${esc(T('To free a spot, use Remove on a parked car or Undo on a car you picked.'))}</span></span></p>` : '';
         return (cars.length ? `<ol class="ga-spot-grid ga3-cars">${cars.join('')}</ol>` : '')
           + (frees.length ? `<ol class="ga3-frees">${frees.join('')}</ol>` : '') + full
           + (locked ? ga3Problem(esc(T('These parking spots take a car only with Experimental on.')), esc(T('Turn on Experimental at the top of this tab.')), ga3ExpBtn()) : '');
@@ -15256,6 +15272,7 @@
               <div class="ga-vcard-title"><span class="nm" id="${lid}-n" data-no-i18n>${esc(m.label || m.name || m.model)}</span>${subLine}${gaM3d(m)}</div>
               ${metaChips ? `<div class="ga-car-meta">${metaChips}</div>` : ''}${rm ? '' : gaTrackerNote(s.file, v) + ga3TrackerFix(s.file, v)}
               ${warn}${act}${rm ? '' : gaLooseMore(s.file, v, rid, lid)}
+              ${warn}${act}${rm ? '' : gaMoveAction(s.file, v, rid, lid)}
             </div>
           </div></li>`;
       }).filter(Boolean).join('')
