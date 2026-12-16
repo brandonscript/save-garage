@@ -10444,6 +10444,8 @@ class H(BaseHTTPRequestHandler):
                 p = json.loads((q.get('path') or ['[]'])[0])
                 if not isinstance(p, list) or not all(isinstance(x, (str, int)) for x in p):
                     raise ValueError('bad path')
+                if q.get('format') == ['json']:
+                    return self._send(200, {'json': savebrowse.raw_json(b, int(q['section'][0], 16), p)})
                 offset = int((q.get('offset') or ['0'])[0])
                 if offset < 0:                  # a slice from the end, not a page of members
                     raise ValueError('bad offset')

@@ -2723,6 +2723,9 @@
     if (view === 'send' && !running() && (st.readyToUpload || sendTarget(st)) && !sentBack(job)) keyCheck();   // before the delete step (1.56.0)
     if (view === 'send' && prepAuto(st, job)) sendPrep();   // the save ready before the delete step, too (1.57.0, encfirst-157)
     if (view === 'edit' && S.tab === 'garage') gaBulletproofMount(main);
+    sdNavSize.disconnect();
+    const sdNav = main.querySelector('.pp3-sd-json-view') && main.querySelector('.edit-nav');
+    if (sdNav) { sdSetTop(sdNav); sdNavSize.observe(sdNav); }
     if (main.querySelector('[data-wd-check]')) wdcMount();           // an earlier clothing edit missing from this download (wardrobecheck.py)
     if (S.gunQ && main.querySelector('[data-gun-scope]')) gunsFilter();   // the Guns tab's search stays applied (1.57.0)
     if (newView && motionOK()) { main.classList.remove('is-entering'); void main.offsetWidth; main.classList.add('is-entering'); }   // a new screen rises in
@@ -27798,6 +27801,56 @@
   // sections in three groups (open to change, not recommended, read-only) with a search; a section's fields as rows, the
   // name first, the value with what it was, the raw key under it.
   const DATA_NOTE = 'Every section of the save, with names where they’re known. A number that is the ID of an item, stat, place or vehicle the app knows shows that name under it. Numbers and true/false values can be changed one at a time; text, the story flow, heists, vehicle records and anything another tab handles stay read-only. Most of these values have unknown meanings, so change one thing, send the save and check it loads.';
+  const sdSetTop = nav => main.querySelector('.pp3-sd-json-view')?.style.setProperty('--sd-top', (nav.offsetHeight + 8) + 'px');
+  const sdNavSize = new ResizeObserver(([entry]) => sdSetTop(entry.target));
+
+  // Format tokens directly. Parsing into JS numbers would round 64-bit IDs, and objects can repeat keys.
+  function sdJsonHtml(text) {
+    let depth = 0;
+    const newline = () => '\n' + '  '.repeat(depth);
+    return text.replace(/"(?:[^"\\]|\\.)*"(\s*:)?|\s+|\{\s*\}|\[\s*\]|[{}\[\],:]|[^\s"{}\[\],:]+/g, (token, colon) => {
+      if (colon) return `<span class="pp3-sd-key">${esc(token.slice(0, -colon.length))}</span>: `;
+      if (/^\s/.test(token)) return '';
+      if (token === '{' || token === '[') { depth++; return token + newline(); }
+      if (token === '}' || token === ']') { depth--; return newline() + token; }
+      if (token === ',') return ',' + newline();
+      if (token === ':') return ': ';
+      if (token[0] === '[' || token[0] === '{') return token;
+      const kind = token[0] === '"' ? 'string'
+        : /^[tfn]/.test(token) ? 'literal' : 'number';
+      return `<span class="pp3-sd-${kind}">${esc(token)}</span>`;
+    });
+  }
+
+  async function sdToggleJson(file, on) {
+    const sd = S.sd[file], cur = sd.cur;
+    if (!cur) return;
+    cur.showJson = on;
+    const current = () => S.sd[file]?.cur === cur && cur.showJson;
+    S.mainKey = ''; renderMain();
+    if (on && cur.json == null) {
+      try {
+        const query = new URLSearchParams({file, section: cur.section, path: JSON.stringify(cur.path), format: 'json'});
+        const result = await api('/api/savedata?' + query);
+        if (!current()) return;
+        if (typeof result?.json !== 'string') {
+          cur.showJson = false;
+          if (S.slot === file && S.tab === 'data') {
+            toast(T('Raw JSON needs the updated server. Restart Save Garage, then refresh this page.'), 'error');
+          }
+        } else cur.json = sdJsonHtml(result.json);
+      } catch (e) {
+        if (!current()) return;
+        cur.showJson = false;
+        if (S.slot === file && S.tab === 'data') problemToast(e);
+      }
+      if (S.slot !== file || S.tab !== 'data') return;
+      S.mainKey = ''; renderMain();
+    }
+    main.querySelector('[data-sd-json]')?.focus({preventScroll: true});
+    main.querySelector('.pp3-sd-json-view')?.scrollIntoView({block: 'start'});
+  }
+
   function panelData(s) {
     const sd = S.sd[s.file], d = draftOf(s.file).raw;
     const head = pp3Adv('Save data', 'Every part of the save, for experts. Most values have unknown meanings: change one thing, send the save, and check it loads.', `<p>${esc(DATA_NOTE)}</p>`, 'danger');
@@ -27820,7 +27873,16 @@
     const n = sd.node, sec = sd.sections.find(x => x.hash === sd.cur.section);
     const crumbs = [`<button class="btn small" data-act="sd-home">Sections</button>`, `<button class="btn small" data-act="sd-open" data-section="${sd.cur.section}" data-path="[]">${esc(sec?.name || '0x' + sd.cur.section)}</button>`]
       .concat(sd.cur.path.map((p, i) => `<button class="btn small" data-act="sd-open" data-section="${sd.cur.section}" data-path='${esc(JSON.stringify(sd.cur.path.slice(0, i + 1)))}'>${esc(String(sd.cur.labels[i] ?? p))}</button>`));
-    const nav = `<nav class="crumbs pp3-crumbs" aria-label="Where you are in the save">${crumbs.join(`<span aria-hidden="true">›</span>`)}</nav>`;
+    const crumbsNav = `<nav class="crumbs pp3-crumbs" aria-label="Where you are in the save">${crumbs.join(`<span aria-hidden="true">›</span>`)}</nav>`;
+    const nav = `<div class="pp3-sd-toolbar">${crumbsNav}
+      <div class="pp3-sd-actions">${sd.cur.showJson && sd.cur.json != null ? '<button type="button" class="btn small" data-act="sd-copy">Copy JSON</button>' : ''}
+        <label class="toggle"><input type="checkbox" role="switch" data-sd-json ${sd.cur.showJson ? 'checked' : ''} ${!n ? 'disabled' : ''}><span class="track" aria-hidden="true"></span>Raw JSON</label>
+      </div></div>`;
+    if (sd.cur.showJson) return `<div class="pp3 pp3-data">${head}<div class="pp3-sd-json-view">${nav}
+      <p class="pp3-sd-caption">Read-only · Saved values only. Pending edits aren’t shown.</p>
+      ${sd.cur.json == null ? '<div class="empty" role="status">Reading…</div>' :
+        `<pre class="pp3-sd-json" tabindex="0" role="region" aria-label="Raw JSON" dir="ltr" data-no-i18n translate="no"><code>${sd.cur.json}</code></pre>`}
+      </div></div>`;
     if (!n) return `<div class="pp3 pp3-data">${head}${nav}<div class="empty">Reading…</div></div>`;
     const ro = n.readOnly;
     const rows = n.items.map(x => {
@@ -27849,9 +27911,11 @@
       sd.cur = {section, path, labels};
       sd.node = null; S.mainKey = ''; renderMain();
     }
+    const cur = sd.cur;
     const offset = append ? sd.node.offset + sd.node.items.length : 0;
     try {
       const n = await api('/api/savedata?file=' + encodeURIComponent(file) + '&section=' + section + '&path=' + encodeURIComponent(JSON.stringify(path)) + '&offset=' + offset);
+      if (sd.cur !== cur) return;
       if (append) { n.items = sd.node.items.concat(n.items); n.offset = sd.node.offset; }
       sd.node = n;
     } catch (e) { problemToast(e); }
@@ -32326,6 +32390,14 @@
       return;
     }
     if (a === 'tp-spot') { tpPickSpot(b.dataset.id); return; }   // Teleport: a named spot, the marker moves there
+    if (a === 'sd-copy') {
+      const code = main.querySelector('.pp3-sd-json code');
+      if (!code) return;
+      const select = () => { code.parentElement.focus({preventScroll: true}); window.getSelection().selectAllChildren(code); };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(code.textContent).then(() => toast(T('JSON copied.'), 'ok'), select);
+      else select();
+      return;
+    }
     if (a === 'sd-home') { S.sd[S.slot].cur = null; S.sd[S.slot].node = null; S.mainKey = ''; renderMain(); return; }
     if (a === 'sd-open') { sdOpen(S.slot, b.dataset.section, JSON.parse(b.dataset.path), b.dataset.label, false); return; }
     if (a === 'sd-more') { const c = S.sd[S.slot].cur; sdOpen(S.slot, c.section, c.path, null, true); return; }
@@ -32652,6 +32724,9 @@
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !$('#passed').hidden) { $('#passed').hidden = true; return; }   // "Edits saved" closes on Escape too
     if (e.key === 'Escape' && e.target.type === 'search' && !e.target.value) { e.target.blur(); return; }
+    if (e.target.matches?.('.pp3-sd-json') && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault(); window.getSelection().selectAllChildren(e.target); return;
+    }
     if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey) && !e.altKey && !$('dialog[open]')) { e.preventDefault(); findOpen(); return; }   // Find a feature
     if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !$('dialog[open]')) {
       const tag = e.target.tagName;
@@ -33044,6 +33119,7 @@
         || el.dataset.gaUnown !== undefined || el.dataset.gaUntrackBox !== undefined) onGarage(el);   // 1.60.0: Remove a garage's and Also remove its tracker's boxes reached nothing
     if (el.dataset.stacks && el.type === 'checkbox') onStacks(el);
     if (el.dataset.edit && el.type === 'checkbox') onEdit(el);
+    if (el.dataset.sdJson !== undefined) { sdToggleJson(S.slot, el.checked); return; }
     if (el.dataset.raw && el.type === 'checkbox') onRaw(el);
     if (el.dataset.find === 'varies' || el.dataset.find === 'named' || el.dataset.find === 'game') {
       S.find[el.dataset.find] = el.checked; S.find.limit = 150;

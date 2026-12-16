@@ -117,6 +117,12 @@ def _rule(sec_hash, txt, path):
     return rule(txt, list(path)) if callable(rule) else rule
 
 
+def raw_json(b, sec_hash, path):
+    """One complete saved subtree, preserving repeated keys and exact numeric tokens."""
+    ents, secs, _, _, _ = money._load(b)
+    return je.get(secs[money._sec(ents, sec_hash)], path).decode('utf-8')
+
+
 def node(b, sec_hash, path, offset=0, limit=200):
     ents, secs, _, _, _ = money._load(b)
     txt = secs[money._sec(ents, sec_hash)]
