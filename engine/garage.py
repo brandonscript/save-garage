@@ -7970,8 +7970,9 @@ def read(b):
             # a police car the game parked under its police spec item (0x4e72e665 is the Gauntlet Hellfire's): named
             # after its model, "(police)"; its model stays unknown to the rest (it is not that model's own item)
             police_of = J(gp.POLICE_ITEMS[r['item']]) if mh_inv is None and r['item'] in gp.POLICE_ITEMS else None
+            # An impound assignment can outlast a vehicle's stay. Use its inventory placement for the display.
             where = 'garage' if par is not None and par['slot'] == S_GARAGE else \
-                'exclusive' if par is v['exclusive'] else 'impound' if r['cols'][V_IMPOUND] else 'storage'
+                'exclusive' if par is v['exclusive'] else 'storage'
             # the spot it stands in: a garage car's own garage_0N (an impound lot's is no spot), an edition car's property
             # and spot (the garage's, else the parking's: the car takes that spot in both, see _taken)
             spot_id = None
