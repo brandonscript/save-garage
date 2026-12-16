@@ -2057,6 +2057,115 @@
     if (typeof c.host === 'string' && c.host) S.restarting = {from: null, host: c.host, down: true, at: Date.now()};
   }
 
+  // Editor locations only. The normal connection, job, and session flow always decides whether editing is available.
+  const EDIT_HASH = '#edit/';
+  const routeFile = s => /^sdimg_[a-z0-9_]+$/i.test(s.file) ? s.file : pbHash(s.file);
+  let pendingLocation = null;
+  function editorReady(st) {
+    return st?.draftSession && viewFor(st) === 'edit' && st.job?.status !== 'running' && !st.update?.restarting
+      && !returnFile && (!xboxUI() || st.xboxCloud?.editorActive);
+  }
+
+  function readEditorLocation(st) {
+    if (!editorReady(st) || !location.hash.startsWith(EDIT_HASH)) return;
+    const [tab, query] = location.hash.slice(EDIT_HASH.length).split('?');
+    const q = new URLSearchParams(query);
+    if (q.get('session') !== st.draftSession || !SECTIONS.some(([id]) => id === tab)) return;
+    const slot = st.slots.find(s => routeFile(s) === q.get('save') && !pendingDec(s));
+    if (!slot) return;
+    S.slot = slot.file;
+    S.tab = tab;
+    const sub = q.get('sub');
+    if (tab === 'wardrobe') {
+      if (['clothing', 'weapons', 'outfits', 'editor', 'barber', 'tools'].includes(sub)) S.wd.sub = sub;
+      if (['lucia', 'jason'].includes(q.get('who'))) S.wd.who = q.get('who');
+      if (WD_STYLE_SET.has(q.get('category'))) S.wd.cat = q.get('category');
+      if (['gear', 'weapons'].includes(q.get('category'))) S.wd.gearCat = q.get('category');
+      if (['ready', 'story', 'slots'].includes(q.get('outfits'))) S.wd.ofView = q.get('outfits');
+    }
+    if (tab === 'garage') {
+      S.ga.sub = ST_BACK.includes(sub) ? sub : 'mine';
+      S.ga.mineQ = S.ga.garageKey = S.ga.looseFilter = '';
+      for (const k of Object.keys(S.ga.open)) if (k.startsWith(slot.file + ':')) delete S.ga.open[k];
+      ST.on = false;
+    }
+    if (tab === 'garage' || tab === 'data') pendingLocation = {file: slot.file, tab, q};
+  }
+
+  // Resolve children only after the selected save's catalogue or section list arrives.
+  function resolveEditorLocation() {
+    if (!pendingLocation) return;
+    const {file, tab, q} = pendingLocation;
+    if (file !== S.slot || tab !== S.tab || q.get('session') !== S.state.draftSession || !editorReady(S.state)) { pendingLocation = null; return; }
+    const data = tab === 'garage' ? S.garage[file] : S.sd[file];
+    if (!data) return;
+    pendingLocation = null;
+    if (data.problem || data.failed) return;
+    if (tab === 'garage') {
+      const plan = gaPlan(file), garage = q.get('garage'), car = q.get('car');
+      if (S.ga.sub === 'mine') {
+        if (['__loose', '__ambient'].includes(garage) || plan.garages.some(g => g.pid === garage)) S.ga.garageKey = garage;
+        const spot = car && [...plan.spots.values()].find(o => o.car?.v?.key === car && (!garage || o.garage.pid === garage));
+        if (spot) {
+          S.ga.open[`${file}:${spot.id}`] = true;
+          requestAnimationFrame(() => {
+            if (S.slot === file && S.tab === tab) main.querySelector(`[data-act="ga-customize"][data-spot="${CSS.escape(spot.id)}"]`)?.scrollIntoView({block: 'center'});
+          });
+        }
+      } else if (S.ga.sub === 'merge' && q.has('studio')) {
+        const model = car?.startsWith('m:') && gaIndex(data).byId.has(car.slice(2));
+        if (model || geCars(slotOf(file), plan).some(c => c.id === car)) stOpen('mine', car);
+      }
+      return;
+    }
+    data.cur = data.node = null;
+    const section = q.get('section');
+    if (!data.sections.some(x => x.hash === section)) return;
+    let path;
+    try { path = JSON.parse(q.get('path') || '[]'); } catch { return; }
+    if (!Array.isArray(path) || !path.every(k => typeof k === 'string' || Number.isSafeInteger(k))) return;
+    const labels = history.state?.sdLabels;
+    data.cur = {section, path, labels: Array.isArray(labels) ? labels : [], showJson: typeof sdToggleJson === 'function' && q.has('json')};
+    sdOpen(file, section, path, null, false, true);
+  }
+
+  function writeEditorLocation() {
+    if (!editorReady(S.state) || pendingLocation || (location.hash && !location.hash.startsWith(EDIT_HASH))) return;
+    const s = slotOf(S.slot);
+    if (!s || pendingDec(s)) return;
+    const q = new URLSearchParams({save: routeFile(s), session: S.state.draftSession});
+    let sdLabels;
+    if (S.tab === 'garage') {
+      const g = S.ga;
+      q.set('sub', g.sub);
+      if (g.sub === 'mine') {
+        const garage = main.querySelector('[data-act="ga-gfilter"][aria-pressed="true"]')?.dataset.key;
+        if (garage) q.set('garage', garage);
+        const open = [...main.querySelectorAll('[data-act="ga-customize"][aria-expanded="true"]')];
+        const spot = (open.find(b => b.dataset.spot === g.lastSpot) || open.at(-1))?.dataset.spot;
+        const key = spot && S.garage[s.file]?.vehicles?.find(v => v.spotId === spot)?.key;
+        if (key) q.set('car', key);
+      } else if (g.sub === 'merge' && ST.on && g.ge.sel) {
+        q.set('studio', '1'); q.set('car', g.ge.sel);
+      }
+    } else if (S.tab === 'wardrobe') {
+      const w = S.wd;
+      q.set('who', w.who); q.set('sub', w.sub);
+      if (w.sub === 'clothing' || w.sub === 'weapons') q.set('category', wdActiveCat());
+      if (w.sub === 'outfits' && w.ofView) q.set('outfits', w.ofView);
+    } else if (S.tab === 'data') {
+      const cur = S.sd[s.file]?.cur;
+      if (cur) {
+        q.set('section', cur.section);
+        if (cur.path.length) q.set('path', JSON.stringify(cur.path));
+        if (cur.showJson) q.set('json', '1');
+        sdLabels = cur.labels;
+      }
+    }
+    const hash = EDIT_HASH + S.tab + '?' + q;
+    if (hash !== location.hash) history.replaceState({...history.state, sdLabels}, '', hash);
+  }
+
   function onState(st) {
     pageVersion ||= st.version;                  // an engine that doesn't version the URLs: the first version this page saw
     if (st.version && st.version !== pageVersion && !st.update?.restarting && reloadForVersion(st)) return;
@@ -2137,6 +2246,7 @@
     // each part drawn on its own: one that fails (a section's data in a shape it doesn't expect) never stops the bar and
     // the job boxes being drawn (1.52.0: it did, so a save's progress or error never showed, and the poll took the
     // exception for Save Garage not answering)
+    if (!prevJob && !S.restarting) safely('editor location', () => readEditorLocation(st));
     safely('status', renderStatus);
     safely('foot', renderFoot);
     safely('route', renderRoute);
@@ -2702,6 +2812,7 @@
       // 1.59.0: GarlicSaves right now, once it comes, on a sign-in card or the Send back step's keys card (gsLine)
       ['signin', 'pair', 'download', 'send'].includes(view) ? gsParts(gsNow()).join('/') : ''].join('|');
     if (key === S.mainKey) return;
+    if (view === 'edit' && pendingLocation) safely('editor selection', resolveEditorLocation);
     const codeShown = !!main.querySelector('[data-signin-code]');
     const newView = view !== S.shownView;
     const had = main.contains(document.activeElement) && document.activeElement !== main ? focusKey(document.activeElement) : null;
@@ -2752,6 +2863,7 @@
     }
     const to = S.scrollTo && document.getElementById(S.scrollTo);   // a character card's Edit: their part of World
     if (to) { S.scrollTo = null; to.scrollIntoView({block: 'start', behavior: motionOK() ? 'smooth' : 'auto'}); }
+    if (view === 'edit') safely('editor URL', writeEditorLocation);
     if (!codeShown && main.querySelector('[data-signin-code]')) main.querySelector('[data-signin-open]')?.focus();   // the code came: next, open GarlicSaves
   }
 
@@ -24266,6 +24378,7 @@
     // EXPCODES' FORK: a search box being typed in keeps its caret across the redraw (the studio's search over every vehicle)
     const caret = had && document.activeElement.matches?.('input[type="search"]') ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
     const t = document.createElement('div'); t.innerHTML = (S.ga.sub === 'merge' ? mmEditor : geEditor)(s, gaPlan(s.file));   // EXPCODES' FORK: Merge Cars
+    safely('editor URL', writeEditorLocation);
     const neu = t.firstElementChild, host = neu.querySelector('[data-ge3d-host]');
     if (GE.el && host) host.append(GE.el);
     // Keep the live strip and its thumbnails in place through loading, including
@@ -27800,9 +27913,9 @@
       <ul class="pp3-list pp3-raws" role="list">${rows}</ul>${more}</div>`;
   }
 
-  async function sdOpen(file, section, path, labelText, append) {
+  async function sdOpen(file, section, path, labelText, append, restoring = false) {
     const sd = S.sd[file];
-    if (!append) {
+    if (!append && !restoring) {
       const same = sd.cur && sd.cur.section === section;
       const labels = same ? sd.cur.labels.slice(0, path.length) : [];
       if (labelText && path.length) labels[path.length - 1] = labelText;
@@ -27814,7 +27927,12 @@
       const n = await api('/api/savedata?file=' + encodeURIComponent(file) + '&section=' + section + '&path=' + encodeURIComponent(JSON.stringify(path)) + '&offset=' + offset);
       if (append) { n.items = sd.node.items.concat(n.items); n.offset = sd.node.offset; }
       sd.node = n;
-    } catch (e) { problemToast(e); }
+      if (restoring && cur.showJson && S.sd[file] === sd) return sdToggleJson(file, true);
+    } catch (e) {
+      if (sd.cur !== cur) return;
+      if (restoring) sd.cur = null;
+      else problemToast(e);
+    }
     S.mainKey = ''; renderMain();
   }
 
@@ -32107,6 +32225,7 @@
       }
       if (a === 'ga-customize') {               // toggle the Customize workshop panel for a parked car
         const spot = b.dataset.spot, ok = `${s.file}:${spot}`;
+        S.ga.lastSpot = spot;
         S.ga.open[ok] = !S.ga.open[ok];
         gaRender();
         $(`[data-act="ga-customize"][data-spot="${CSS.escape(spot)}"]`)?.focus({preventScroll: true});
@@ -33047,6 +33166,10 @@
 
   // ------------------------------------------------------------ start
   const openHash = () => {
+    if (location.hash.startsWith(EDIT_HASH) && S.state && editorReady(S.state)) {
+      readEditorLocation(S.state);
+      S.mainKey = ''; renderMain(); renderPending(); return;
+    }
     if (location.hash === '#usage') { S.manualView = 'usage'; S.mainKey = ''; renderMain(); renderStatus?.(); return; }
     // a shared look's link (#wdx=SG2-L-... or SG2-J-..., SG1- before 1.57.0, ui/wardrobe/share.js LINK_PREFIX): the new
     // Wardrobe, on for this visit (the switch isn't stored), on the code's character; its Share module reads the link
