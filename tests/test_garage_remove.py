@@ -338,7 +338,12 @@ class PhoneAndStorageRemoval(unittest.TestCase):
 
         self.assertEqual((personal['where'], personal['storage'], personal['tracked']), ('storage', 'personal', True))
         self.assertEqual(personal['plate'], 'J26 4B7')
-        self.assertFalse(personal['plateEdit'])
+        self.assertTrue(personal['plateEdit'])
+        self.assertFalse(personal['plateTested'])
+        edited, _ = garage.apply(b, {'plates': [{'key': personal['key'], 'from': personal['plate'], 'to': 'ABC 123'}]})
+        saved = next(v for v in garage.read(edited)['vehicles'] if v['key'] == personal['key'])
+        self.assertEqual(saved['plate'], 'ABC  123')
+        self.assertEqual(saved['storage'], 'personal')
         self.assertFalse(parked['tracked'])
         self.assertIsNone(parked['storage'])
 

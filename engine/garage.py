@@ -2315,7 +2315,7 @@ def _drop_plate_words(raw):
     return record_drop_words(raw, gpl.PLATE_TEXT_WORDS)
 
 
-def _plates(v, recs):
+def _plates(v, recs, loose=False):
     """{row GUID: {key, index, plate, why, offset, old}} for every vehicle of inventory 0: the plate the save holds for
     a car parked in a garage spot (plate: its text, or None), and why it can't be changed (why: None when it can). why:
     no_record (SaveKey 0), not_parked (a personal, edition or impounded car, or a story car in a safehouse's parking),
@@ -2346,8 +2346,10 @@ def _plates(v, recs):
         if not key:
             car['why'] = 'no_record'
             continue
-        if prop is None or cont['slot'] == S_AMBIENT or r['slot'] not in SPOT_INDEX or \
-                PROPERTIES.get(prop['item'], {}).get('kind') == 'impound':
+        impounded = prop is not None and PROPERTIES.get(prop['item'], {}).get('kind') == 'impound'
+        parked = prop is not None and not impounded and cont['slot'] != S_AMBIENT and r['slot'] in SPOT_INDEX
+        personal = par is not None and par['item'] == VEHICLE_STORAGE_PERSONAL
+        if not (parked or (loose and (personal or impounded))):
             car['why'] = 'not_parked'
             # Read-only display plate for cars outside a garage (e.g. phone/personal cars), without enabling edits
             if refs[key] == 1 and len(by_id.get(key, [])) == 1:
@@ -2378,7 +2380,7 @@ def _plates(v, recs):
         form, car['offset'], car['old'] = p
         car['plate'] = plate_text(car['old'])
         car['why'] = 'street_record' if form != 'garage' else 'no_plate' if car['plate'] is None else None
-        car['tested'] = car['why'] is None
+        car['tested'] = parked and car['why'] is None
         # a plate the editor can change but whose last position is blank: the game reads that as "no plate" and keeps the
         # car's registered plate (plate_halves refuses to write one now, but an older version or another editor could)
         car['reverts'] = car['why'] is None and car['old'][PLATE_LEN - 1:PLATE_LEN] in (b' ', b'\x00')
@@ -5443,7 +5445,7 @@ def _plan_plates(req, s, v):
             raise ValueError
     except (KeyError, ValueError, TypeError, money.SaveError):
         raise fl.FeatureError('garage_layout')
-    cars = _plates(v, recs)
+    cars = _plates(v, recs, loose=True)
     plan = []
     for e in req['plates']:
         hits = [(g, c) for g, c in cars.items() if c['key'] == fl.hexid(e['key'])]
@@ -7837,6 +7839,7 @@ def read(b):
             recs = fl.payload(s.text(SEC_VEH), SEC_VEH)[K_RECORDS]
             recs_list = recs if isinstance(recs, list) else []
             cars = _plates(v, recs_list)
+            editable_plates = _plates(v, recs_list, loose=True)
             ups = _upgrades(v, recs_list, cars)
             trackers = _car_trackers(v, recs_list)
             car_mods = _car_mods(v, recs_list, cars)
@@ -7844,6 +7847,7 @@ def read(b):
             car_specs = _car_specs(v, recs_list, cars)
         except (KeyError, ValueError, TypeError, money.SaveError):
             recs_list, cars, ups, trackers, car_mods, car_sirens, car_specs = [], {}, {}, {}, {}, {}, {}
+            editable_plates = {}
         rec_by_id = {}
         for i, rec in enumerate(recs_list):
             if isinstance(rec, dict) and isinstance(rec.get(K_REC_ID), int):
@@ -7907,6 +7911,7 @@ def read(b):
                 'share_no_record' if not (cars.get(r['guid']) or {}).get('key') else \
                 'model_held_back' if mh_inv in HELD_BACK else \
                 'share_edition_car' if edition_copy(mh_inv, r, _record_model(raw_r)) else None
+            plate_info = editable_plates.get(r['guid'], {})
             vehicles.append({'model': fl.hexid(mh) if mh is not None else None, 'item': fl.hexid(r['item']),
                              'label': label, 'where': where,
                              'storage': storage, 'guid': '%016x' % (r['guid'] & M64), 'tracked': tracked,
@@ -7941,13 +7946,13 @@ def read(b):
                              'key': (cars.get(r['guid']) or {}).get('key'), 'plate': (cars.get(r['guid']) or {}).get('plate'),
                              # the plate_text word its record holds, if any (PLATE WORD): the game shows that word's plate
                              'plateWord': (cars.get(r['guid']) or {}).get('word'),
-                             'plateEdit': bool(cars.get(r['guid'])) and cars[r['guid']]['why'] in PLATE_EDIT,
-                             'plateWhy': (cars.get(r['guid']) or {'why': 'layout'})['why'],
+                             'plateEdit': bool(plate_info) and plate_info['why'] in PLATE_EDIT,
+                             'plateWhy': plate_info.get('why', 'layout'),
                              # 'set', 'placeholder' (the game's BOB  RU: it picks a plate when the car comes out) or 'none'
                              'plateState': (cars.get(r['guid']) or {}).get('state', 'none'),
                              # a plate change PS5-tested for this kind of record (a garage-form record with a plate)
-                             'plateTested': (cars.get(r['guid']) or {}).get('tested', True),
-                             'plateReverts': (cars.get(r['guid']) or {}).get('reverts', False),
+                             'plateTested': plate_info.get('tested', True),
+                             'plateReverts': plate_info.get('reverts', False),
                              'upgradeEdit': bool(up) and not up['why'],
                              'upgradeWhy': (up or {'why': 'layout'})['why'],
                              'upgrades': {'installed': up['installed'], 'canAdd': up['canAdd'], 'blocked': up['blocked']} if up and not up['why'] else None,

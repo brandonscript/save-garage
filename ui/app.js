@@ -16589,7 +16589,8 @@
         const plateTag = rm ? '' : v.plate ? `<span class="ga-mini-plate" data-no-i18n dir="ltr" title="${esc(T('License plate'))}">${esc(v.plate)}</span>` : gaNoPlate(v);
         const activeTag = v.tracked ? `<span class="ga-flag is-active" title="${esc(T('Currently active or last driven in game'))}">Active car</span>` : '';
         const noRecTag = !v.record && v.where !== 'exclusive' ? `<span class="ga-flag" title="${esc(T('Without a parts record the game spawns the car without wheels.'))}">No parts record</span>` : '';
-        const topRight = [rm ? '<span class="ga-flag warn">Will be removed</span>' : '', modTag, activeTag].filter(Boolean).join('');
+        const damageTag = v.condition?.damaged ? '<span class="ga-flag warn">Damaged</span>' : '';
+        const topRight = [rm ? '<span class="ga-flag warn">Will be removed</span>' : '', modTag, activeTag, damageTag].filter(Boolean).join('');
         const metaChips = [ownerTag, plateTag, noRecTag].filter(Boolean).join('');
         const act = !rid ? ''
           : rm ? `<div class="ga-car-acts"><button class="btn small" data-act="ga-rmloose" data-rid="${esc(rid)}" aria-describedby="${lid}-n">${ic('restore')}Keep this car</button></div>`
@@ -16604,6 +16605,7 @@
             <div class="ga-vcard-body">
               <div class="ga-vcard-title"><span class="nm" id="${lid}-n" data-no-i18n>${esc(m.label || m.name || m.model)}</span>${subLine}${gaM3d(m)}</div>
               ${metaChips ? `<div class="ga-car-meta">${metaChips}</div>` : ''}${rm ? '' : gaTrackerNote(s.file, v) + ga3TrackerFix(s.file, v)}
+              ${!rm && v.plateEdit ? `<details><summary>Edit plate</summary>${gaPlateCtl(s.file, v, lid)}</details>` : ''}
               ${warn}${act}${rm ? '' : gaLooseMore(s.file, v, rid, lid)}
             </div>
           </div></li>`;
