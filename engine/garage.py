@@ -4243,7 +4243,7 @@ def _choice(choice):
         raise fl.FeatureError('not_supported_yet')
     if set(choice) - {'add', 'properties', 'plates', 'upgrades', 'remove', 'replace', 'untag', 'untrack', 'tracker', 'experimental',
                       'autosave', 'mods', 'partSwaps', 'mmSwaps', 'finishes', 'sirens', 'owners', 'shared', 'moves', 'specs',
-                      'trunks', 'condition', 'renumber', 'bulletproof'}:
+                      'trunks', 'condition', 'renumber', 'bulletproof', 'ambientTrackers'}:
         raise fl.FeatureError('bad_request')
     # renumber: "all", or the record ids of cars whose record number another record shares (RECORD NUMBERS)
     renumber_raw = choice.get('renumber')
@@ -4331,6 +4331,12 @@ def _choice(choice):
                 raise fl.FeatureError('bad_request')
         upgrades.append({'key': key, 'add': want})
     exp = choice.get('experimental', False)
+    targets = choice.get('ambientTrackers', {})
+    if not isinstance(targets, dict) or (targets and exp is not True):
+        raise fl.FeatureError('bad_request')
+    ambient = {_hexid(k, 'bad_request'): _hexid(x, 'bad_request') for k, x in targets.items()}
+    if len(ambient) != len(targets) or 0 in ambient or 0 in ambient.values():
+        raise fl.FeatureError('bad_request')
     autosave = choice.get('autosave')
     if not isinstance(exp, bool) or not (autosave is None or isinstance(autosave, bool)):
         raise fl.FeatureError('bad_request')
@@ -4879,7 +4885,7 @@ def _choice(choice):
         if any(mv['to'][0] in gone for mv in moves):
             raise fl.FeatureError('bad_spot', 'that garage is removed in this same edit')
     return {'add': out, 'give': gives, 'ledger': ledger, 'unown': unown, 'experimental': exp, 'autosave': autosave, 'plates': edits,
-            'upgrades': upgrades, 'remove': remove, 'replace': replace, 'untag': untag, 'untrack': untrack, 'tracker': tracker,
+            'upgrades': upgrades, 'remove': remove, 'replace': replace, 'untag': untag, 'untrack': untrack, 'tracker': tracker, 'ambientTrackers': ambient,
             'mods': mods, 'mmSwaps': swaps, 'finishes': finishes, 'sirens': sirens, 'owners': owners, 'moves': moves, 'specs': specs, 'trunks': trunks,
             'condition': condition, 'renumber': renumber, 'bulletproof': protection}
 
@@ -5785,6 +5791,110 @@ def _car_trackers(v, recs):
                           'kind': 'advanced' if 'advanced' in kinds else 'integrated' if 'integrated' in kinds else
                           'military' if 'military' in kinds else 'aircraft', 'words': tw, 'rows': trows, 'why': why}
     return out
+
+
+K_AMBIENT_KEY, K_AMBIENT_OWNER, K_AMBIENT_ACTIVE = '$0x044dcf59', '$0x8d510c64', '$0xe84872f9'
+
+
+def _ambient_records(s, v, recs):
+    """ScriptVehicleTracking's AmbientVehicleSaveData, excluding any inventory/impound overlap."""
+    try:
+        wrap = json.loads(s.text(SEC_TRACK))[SCRIPT][fl.key(SEC_TRACK)][K_TRACK_WRAP]
+        entries = wrap[K_TRACK_IMPOUND]
+        world = wrap.get(K_TRACK_WORLD, [])
+        if not isinstance(entries, list) or not isinstance(world, list):
+            return
+    except (KeyError, TypeError, ValueError, money.SaveError, fl.FeatureError):
+        return
+
+    def field(row, k):
+        x = row.get(k) if isinstance(row, dict) else None
+        return x & M32 if type(x) is int else 0
+
+    keys = Counter(field(e, K_AMBIENT_KEY) for e in entries)
+    serials = Counter(field(e, K_TRACK_SERIAL) for e in entries)
+    for inv in v['invs']:
+        obj = inv.get(K_VEH) or {}
+        for col, counts in ((V_KEY, keys), (V_SERIAL, serials)):
+            counts.update(x & M32 for x in (obj.get(col) or {}).get('$data', []) if type(x) is int)
+    indices = {}
+    for i, r in enumerate(recs):
+        indices.setdefault(field(r, K_REC_ID), []).append(i)
+    positioned = {field(e, K_TRACK_SERIAL) for e in world if isinstance(e, dict) and e.get('$0x0c928991')}
+    for e in entries:
+        key, serial = field(e, K_AMBIENT_KEY), field(e, K_TRACK_SERIAL)
+        if not key or not serial or keys[key] != 1 or serials[serial] != 1 or len(indices.get(key, ())) != 1:
+            continue
+        i = indices[key][0]
+        raw = _record_raw(recs[i])
+        mh = _record_model(raw)
+        if mh not in MODELS:
+            continue
+        words, plate = record_words(raw), record_plate(raw)
+        trackers = [w for w in words or () if w in TRACKER_WORDS]
+        owner = {OWNER_LUCIA: 'lucia', OWNER_JASON: 'jason'}.get(field(e, K_AMBIENT_OWNER))
+        car = {'key': fl.hexid(key), 'serial': fl.hexid(serial), 'model': fl.hexid(mh), 'label': model_label(mh),
+               'owner': owner, 'active': e.get(K_AMBIENT_ACTIVE) is True, 'positionSaved': serial in positioned,
+               'plate': plate_text(plate[2]) if plate else None,
+               'trackerKind': TRACKER_WORDS[trackers[0]] if len(trackers) == 1 else None,
+               'trackerEdit': bool(owner and trackers == [ADVANCED_TRACKER] and plate and plate[0] == 'street')}
+        yield car, i, raw
+
+
+def _ambient_cars(s, v, recs):
+    import vehicleshare
+    cars = []
+    for car, _, raw in _ambient_records(s, v, recs):
+        cars.append(car)
+        words = record_words(raw)
+        if not words or not car['plate']:
+            continue
+        # No inventory tree on a street car. Use stock child rows and the saved appearance.
+        mh = int(car['model'], 16)
+        try:
+            clone = {'model': car['model'], 'preset': '00000000', 'name': ['00000000'] * 2,
+                     'plate': record_plate(raw)[2].decode('ascii').rstrip('\0').ljust(8),
+                     'words': [fl.hexid(w) for w in words if w not in TRACKER_WORDS and
+                               w != vehicleshare.MARKER and w not in gpl.PLATE_TEXT_WORDS],
+                     'rows': [[fl.hexid(item), fl.hexid(slot), bool(eq), 1]
+                              for item, slot, eq in _written_child_rows(mh)]}
+            vehicleshare.catalogue_check(vehicleshare.check_car(clone))
+            car['copyCode'] = vehicleshare.encode(clone)
+        except (fl.FeatureError, ValueError, KeyError):
+            continue
+    return cars
+
+
+def _apply_ambient_trackers(b, targets):
+    """Keep the street record, including all position and condition tags, in place."""
+    s = fl.Save(b)
+    t = s.text(SEC_VEH)
+    recs = fl.payload(t, SEC_VEH)[K_RECORDS]
+    cars = {int(c['key'], 16): (c, i, raw) for c, i, raw in _ambient_records(s, _view(s.text(SEC_INV)), recs)}
+    edits, log = [], []
+    for key, serial in targets.items():
+        if key not in cars or int(cars[key][0]['serial'], 16) != serial:
+            raise fl.FeatureError('stale_item')
+        car, i, raw = cars[key]
+        if car['trackerKind'] == 'integrated':
+            continue
+        if not car['trackerEdit']:
+            raise fl.FeatureError('read_only')
+        words = list(record_words(raw))
+        words[words.index(ADVANCED_TRACKER)] = INTEGRATED_TRACKER
+        updated, _ = record_set_words(raw, words)
+        edits.append({'index': i, 'raw': updated})
+        log.append({'what': 'garage', 'step': 'ambientTracker', 'key': car['key'], 'model': car['model'],
+                    'label': car['label'] + ' street tracker', 'from': 'advanced', 'to': 'standard', 'experimental': True})
+    if not edits:
+        return b, []
+    t2, _ = _write_record_edits(t, recs, [], [], raws=edits)
+    s.set_text(SEC_VEH, t2)
+    out = s.build()
+    checked = fl.payload(fl.Save(out).text(SEC_VEH), SEC_VEH)[K_RECORDS]
+    if any(_record_raw(checked[e['index']]) != e['raw'] for e in edits):
+        raise fl.FeatureError('verify_failed')
+    return out, log
 
 
 def _plan_untrack(req, v, state):
@@ -7374,6 +7484,9 @@ def _apply_main(b, req):
     if req.get('unown'):                                # REMOVING A GARAGE (#313), after the cars the edit takes out
         b, ulog = _apply_unown(b, req)
         log += ulog
+    if req.get('ambientTrackers'):
+        b, alog = _apply_ambient_trackers(b, req['ambientTrackers'])
+        log += alog
     if req['untrack']:                                  # trackers out of parked cars (REMOVE TRACKER), in place
         b, ulog = _apply_untrack(b, req)
         log += ulog
@@ -7996,6 +8109,7 @@ def read(b):
             if mh is not None:
                 mod_models.add(mh)
         out['vehicles'] = vehicles
+        out['ambientVehicles'] = _ambient_cars(s, v, recs_list)
         out['untag'] = {'count': sum(1 for x in tags.values() if x is None), 'experimental': True, 'tested': False}
         # RECORD NUMBERS (1.58.0): cars whose record number another record of the save has, and which "renumber" changes
         try:
