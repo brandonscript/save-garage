@@ -89,7 +89,8 @@ REFUSED (FeatureError, .detail says more where it helps)
   share_empty, share_too_long, share_not_code, share_outfit_code (an outfit code: Outfit editor's Import), share_version,
   share_checksum (a character wrong or missing), share_bad_code (the checksum adds up but what is in it isn't a car),
   share_bad_file, share_too_big, share_base_changed (made from a build this Save Garage has differently),
-  share_unknown_model, model_held_back, share_edition_car (an edition car: the Garage's Edition cars add those),
+  share_unknown_model, model_held_back, share_edition_car (an edition car: the Garage's Edition cars add those; the
+  GTA+ Elegy only, never a normal '90 Elegy of the same model: EDITION COPIES in garage, #425),
   share_edition_missing (a car of an edition this save doesn't have), share_tracker (a tracker word or row),
   share_wrong_part (a mod row in another model's part slot; a body part of other models is not refused since
   truckcode-160: PARTS FROM OTHER CARS IN A CODE),
@@ -982,12 +983,14 @@ def export(b, key, parking=False):
     if raw is None:
         raise _err('share_no_record')
     mh = g._record_model(raw)
+    if mh in g.EDITION_VARIANT.values():
+        raise _err('share_edition_car')               # the GTA+ Elegy's record (EDITION COPIES in garage)
     m = g.MODELS.get(mh)
     if m is None or m['item'] != row['item']:
         raise _err('read_only', 'model')
     if mh in g.HELD_BACK:
         raise _err('model_held_back')
-    if mh in g.EDITIONS:
+    if g.edition_copy(mh, row):                         # a normal '90 Elegy shares (#425)
         raise _err('share_edition_car')
     words, plate = g.record_words(raw), g.record_plate(raw)
     if words is None or plate is None:
@@ -1226,7 +1229,7 @@ def catalogue_check(car):
         raise _err('share_unknown_model')
     if mh in g.HELD_BACK:
         raise _err('model_held_back', g.HELD_BACK[mh])
-    if mh in g.EDITIONS:
+    if g.edition_copy(mh, items={int(r[0], 16) for r in car['rows']}):   # a normal '90 Elegy imports (#425)
         raise _err('share_edition_car')
     words = [int(x, 16) for x in car['words']]
     bad = [w for w in words if w in g.TRACKER_WORDS or w == MARKER]
@@ -1234,6 +1237,11 @@ def catalogue_check(car):
     rows = [(int(a, 16), int(b, 16), eq, q) for a, b, eq, q in car['rows']]
     if bad or any(it in g.TRACKER_ITEMS or sl == tslot for it, sl, _, _ in rows):
         raise _err('share_tracker')
+    # BOOST ON A VEHICLE WITH NO ENGINE (garage.py BOOST_CRASH_MODELS, nitrocrash-164): a shared code can't bring a
+    # nitrous/KERS boost onto the firetruck or wheelchair either -- the game crashes when one is called/spawned with it
+    # fitted. Refused as the add/parked/swap/upgrade paths do (mod_boost_crash), so no write path lets one through.
+    if mh in g.BOOST_CRASH_MODELS and any(w in g.BOOST_WORDS for w in words):
+        raise _err('mod_boost_crash')
     # PARTS FROM OTHER CARS IN A CODE (truckcode-160): another model's body part is kept where this model has its slot
     # and left out where it doesn't (other_parts), never a refusal of the whole car
     kept, skipped = other_parts(car)
@@ -1315,6 +1323,14 @@ def notes(car):
     if skipped:
         out.append({'kind': 'parts_skipped', 'count': len(skipped), 'why': 'no_slot', 'slots': _slot_labels(skipped),
                     'words': [x['word'] for x in skipped]})
+    # UNSAVED STATE (sharecodemodel-164, Discord threads SLED HOSS 1581183661271678986, Titan Marshall, weaponized v2):
+    # a code whose record is exactly the model's stock build carries no custom parts. A car built in the game but never
+    # saved to a garage first keeps the stock build on disk, so it shares as the plain base car and a player who
+    # expected their build is confused the code "looks fine". Said honestly on the import card, never a refusal.
+    stock = _base(mh, BASE_STOCK, 0)
+    if stock is not None and not kept \
+            and sorted(int(x, 16) for x in car['words']) == sorted(stock):
+        out.append({'kind': 'stock'})
     return out
 
 
