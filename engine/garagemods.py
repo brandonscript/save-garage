@@ -1642,7 +1642,7 @@ MODS = {
         'towing': ('781c283fe2749307', 'e2749307', True),
         'rims': ('|rims:car', '3668b49b568675d062e58e9265930fdf8b9b9a689357eb68ade52642c6b1c0ce', True),
         'wheel_rim_size': ('|wheel_rim_size', '50caf1679bee0758c58a5a90f5a93b31', True),
-        'livery': ('433ece3451946adf8228803c', '433ece3451946adf', True),
+        'livery': ('433ece3451946adf8228803c87caec37', '433ece3451946adf', True),
         'plate_front_rear': ('|plate_front_rear:car', '362a596f364a5fa54424fb5a51e510e068d909e26fc679ee9ca35c5df6f10845', True),
         'plate_base': ('|plate_base', '00d34c67f3400207fae7257c', True),
         'respray_ext_bumper_f': ('|respray_ext_bumper_f', 'b0ce883c', True),
@@ -8156,6 +8156,7 @@ NEW_157 = ('bumper_f_canards', 'roof_scoops', 'sidesteps', 'induction', 'bonnet_
 NEW_160 = ('light_tint_rear', 'lights_front', 'bike_windshield', 'bike_fairing_front', 'bike_fairing_rear', 'bike_mudguard_f', 'bike_mudguard_r', 'bike_handlebars', 'bike_handguards', 'bike_forks', 'fuel_tank', 'sprocket')
 NOT_3D = ('wheel_rim_size', 'respray_ext_bumper_f', 'respray_ext_bumper_r', 'respray_ext_bonnet', 'respray_ext_mirrors', 'respray_ext_trim1', 'respray_ext_roof', 'respray_ext_spoiler_body', 'respray_ext_bedliner', 'respray_eng_exh_tips', 'respray_int_stitching', 'respray_wheel_brake_caliper', 'light_tint_front', 'exhaust_vfx', 'engine', 'transmission', 'boost', 'tyres_sidewall_sticker', 'light_tint_rear')
 NAMES = {
+    'Dragon Gate Furia': '87caec37',
     '00s Classic Six Rims': '4c414588',
     '00s Crawler Rims': '57fc5d06',
     '00s Split Rims': '59cd60a8',
