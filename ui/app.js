@@ -24369,11 +24369,14 @@
     const soOn = o => o.ws.every(w => Object.values(set).some(m => m.part === w && m.from === o.x.model));
     const soPic = o => { const m = X.byId.get(o.x.model); return o.x.image ? `<img class="ge-card-pic" src="art/standouts/${esc(o.x.image)}" alt="" width="120" height="68" loading="lazy">`
       : gaArt(m) ? gaPicImg(m) : `<img class="ge-card-pic" data-pm-thumb="${o.x.model}:body:body" alt="" width="120" height="68">`; };
-    const soHtml = SO.length ? `<h5 class="ga3-pgroup-h">${ic('sparkles')}<span>Standout looks (${SO.length}): their stickers and vinyls</span></h5>
+    const dragonGate = car.model === '3944d5a0' && geSlots(s.file, car.model)?.some(sl => sl.slot === 'livery' && sl.options.includes('87caec37'));
+    const ownLiveryOn = (gePicks(s.file, car).livery ?? car.v?.mods?.slots?.livery?.part) === '87caec37';
+    const ownLivery = dragonGate ? `<li><button type="button" class="pm-car${ownLiveryOn ? ' is-on' : ''}" data-act="pm-own-livery" data-part="87caec37" data-name="dragon gate furia livery" aria-pressed="${ownLiveryOn}"${gaExpOn(s.file) ? '' : ' disabled title="Turn on Experimental to change this car’s livery"'}>Dragon Gate Furia</button></li>` : '';
+    const soHtml = SO.length || dragonGate ? `<h5 class="ga3-pgroup-h">${ic('sparkles')}<span>Standout looks (${SO.length + Number(!!dragonGate)}): their stickers and vinyls</span></h5>
       <p class="ge-fine">📷 = the picture is the real standout car, so you see the look before you put it on. A click puts its stickers on this car (they are made for that car, so they can sit oddly).</p>
-      <ul class="pm-cars pm-liv-list mm-so">${SO.map(o => `<li><button type="button" class="pm-car${soOn(o) ? ' is-on' : ''}" data-act="pm-standout" data-m="${o.x.model}" data-p="${o.x.preset}" aria-pressed="${soOn(o)}" data-name="${esc(pmNorm(o.x.name))}">${soPic(o)}<span data-no-i18n>${o.x.image ? '📷 ' : ''}${esc(o.x.name)}</span></button></li>`).join('')}</ul>
-      <h5 class="ga3-pgroup-h">${ic('sparkles')}<span>Liveries (${out.length})</span></h5>` : '';
-    if (bare) return soHtml + top + `<ul class="pm-cars pm-liv-list">${out.map(x => { const m = X.byId.get(x.h);
+      <ul class="pm-cars pm-liv-list mm-so">${ownLivery}${SO.map(o => `<li><button type="button" class="pm-car${soOn(o) ? ' is-on' : ''}" data-act="pm-standout" data-m="${o.x.model}" data-p="${o.x.preset}" aria-pressed="${soOn(o)}" data-name="${esc(pmNorm(o.x.name))}">${soPic(o)}<span data-no-i18n>${o.x.image ? '📷 ' : ''}${esc(o.x.name)}</span></button></li>`).join('')}</ul>
+      <h5 class="ga3-pgroup-h">${ic('sparkles')}<span>Liveries (${out.length + Number(!!dragonGate)})</span></h5>` : '';
+    if (bare) return soHtml + top + `<ul class="pm-cars pm-liv-list">${ownLivery}${out.map(x => { const m = X.byId.get(x.h);
         return `<li><button type="button" class="pm-car${on(x.w) ? ' is-on' : ''}" data-act="pm-livery" data-m="${x.h}" data-slot="${x.liv}" data-part="${x.w}" data-name="${esc(pmNorm(x.name + " livery"))}" aria-pressed="${on(x.w)}">${gaArt(m) ? gaPicImg(m) : `<img class="ge-card-pic" data-pm-thumb="${x.h}:body:body" alt="" width="120" height="68">`}<span>${esc(x.name)} livery ${x.i + 1}</span></button></li>`; }).join('')}</ul>`;
     return `<details class="pm-livs"${PM.livOpen ? ' open' : ''}><summary class="ga3-pgroup-h">${ic('sparkles')}<span>Liveries from every car (${out.length})</span> ${PM_BADGE}</summary>
       ${top}
@@ -24807,6 +24810,10 @@
       pmStore(s.file, car, true)[`test:${h}`] = {test: true, name: v, from: '', put: [h], drop: []};
       pmAfter(s, car); return;
     }
+    if (b.dataset.act === 'pm-own-livery') {
+      geSelect({dataset: {geSlot: 'livery'}, value: b.dataset.part});
+      return;
+    }
     if (b.dataset.act === 'pm-livery') {
       const src = geSource(car), st = pmStore(s.file, car, true), sl = b.dataset.slot, mm = {from: b.dataset.m, slot: sl, part: b.dataset.part};
       PM.livOpen = true;
@@ -24906,9 +24913,20 @@
       row.classList.toggle('pm-miss', !pmMatch(row.textContent, name, q, slots));
     }
     for (const g of box.querySelectorAll('.ga3-pgroup')) g.classList.toggle('pm-miss', !!q && !g.querySelector('.ge-slot:not(.pm-miss)'));
-    for (const c of box.querySelectorAll('.pm-cars:not(.is-one) .pm-car')) c.parentNode.classList.toggle('pm-miss', !!pmNorm(q) && !c.dataset.name.includes(pmNorm(q)));
     const hits = box.querySelector('.pm-hits');
     if (!hits) return;
+    const liveries = box.querySelector('[data-mm-pane="liv"]');
+    if (liveries) {
+      let found = false;
+      for (const card of liveries.querySelectorAll('.pm-liv-list .pm-car, .mm-glitch .mm-qtile')) {
+        const match = pmMatch(`${card.textContent} ${card.title}`, '', q, slots);
+        card.closest('li').hidden = !match;
+        found ||= match;
+      }
+      hits.innerHTML = pmNorm(q) && !found ? `<p class="ge-fine">${esc(T('No matching liveries.'))}</p>` : '';
+      return;
+    }
+    for (const c of box.querySelectorAll('.pm-cars:not(.is-one) .pm-car')) c.parentNode.classList.toggle('pm-miss', !!pmNorm(q) && !c.dataset.name.includes(pmNorm(q)));
     const n = pmNorm(q);
     if (!n || n.length < 2) { hits.innerHTML = ''; return; }
     const ids = Object.keys(G), nm = h => G[h]?.name || h;
