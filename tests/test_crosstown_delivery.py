@@ -20,7 +20,7 @@ const gaIndex = () => ({editionOf: {[id]: 'GTA+'}});
 const gaDraft = () => ({add: {}, give: {}});
 const gaExpOn = () => true, gaVehicles = () => 0;
 const GA_EXP = new Set(), GA_KIND = {edition: 'Edition garage'};
-const gaPropTitle = () => 'Crosstown Garage', riskTag = () => '', gaUnownHTML = () => '', gaRecoverHTML = () => '';
+const gaPropTitle = () => 'Crosstown Garage', riskTag = () => '', gaUnownHTML = () => '', gaRecoverHTML = () => '', gaHouseHTML = () => '';
 const nf = new Intl.NumberFormat('en');
 const plan = {spots: new Map(), edBlocked: {}};
 const render = () => gaProperties({file: 'sample'}, plan);
