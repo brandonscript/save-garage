@@ -110,8 +110,7 @@ class Pieces(unittest.TestCase):
                 if not p['offered']:                                            # 1.57.0: no longer offered (#263)
                     self.assertIn(P.NOT_SHOWN_NOTE, g['note'])
                 elif p['noshow']:                                               # 1.57.0: refused, not shown (#297)
-                    self.assertIn(P.NO_SHOW_NOTE, g['note'])
-                    self.assertIn('Doesn’t show on Xbox (player test)', g['note'])
+                    self.assertIn(P.NO_SHOW_PS5_NOTE if p['noshow'] == 'ps5' else P.NO_SHOW_NOTE, g['note'])
                 else:
                     self.assertIn('may not stay on', g['note'])
                     self.assertIn('a PS5 dropped it' if p['dropped'] else 'other characters only', g['note'])   # 1.55.0 masks
@@ -139,7 +138,8 @@ class Edit(unittest.TestCase):
             kits = [[p['id'], p['state']]]
             with self.subTest(p['id']):
                 pieces = lambda who, allow: X.check_pieces(self.b, edit(who, kits, allow)['outfitEditor'])[who][EMPTY][p['id']]  # noqa: E731
-                if p['noshow']:                                                 # 1.57.0 (#297): refused, the allow or not
+                if p['noshow']:                                                 # 1.57.0 (#297): refused without the allow.
+                    # 1.69.0: with it too, on a PS5 (the default here) as on an Xbox (test_noshow_164)
                     self.assertEqual(pieces(p['who'], None), ['not_shown'])
                     self.assertEqual(pieces(p['who'], True), ['not_shown'])
                     self.assertEqual(pieces(OTHER[p['who']], True), ['not_compatible'])
@@ -254,7 +254,7 @@ class Page(unittest.TestCase):
         self.assertIn("find: 'Costume looks'", APP)
 
     def test_new_text_in_every_language(self):
-        self.assertEqual(len(LANGS), 14)
+        self.assertEqual(len(LANGS), 15)
         texts = ({LINES['lucia'], 'Costume looks', M.COMBOS['try_on']['note'], M.COMBOS['mascot_head']['note']}
                  | {lk['title'] for lk in COSTUME}
                  | {f'Furry, mascot and animal costumes and a few uniforms for {w}. Most use pieces only other characters wear '

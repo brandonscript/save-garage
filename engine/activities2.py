@@ -143,6 +143,20 @@ RACE CHALLENGE GOLD MEDALS 0/10 (racechallenges; gold encoding inferred from the
               ranges' scale; the line stays 'inferred'.
   writes      highestmedal = 4 (GOLD) where lower; the counter is raised to the number of challenges at gold (never
               lowered, so a 1.36 save's 13 at silver become 13 at gold, counted once). Times and scores are left at 0.
+  best time   (1.61.0, GitHub #278, jasonfrancey594-sketch, Xbox) after the gold edit the Gellhorn Raceway trial read
+              gold on the map; he then finished it in the game with silver and the map went back to silver. With
+              besttime 0 (and the ScriptContentPersistent best time int, 3740a1c1 for this trial) there is no record
+              to beat, so the game takes the slower run as the record and sets the medal from it. The fields are known
+              (besttime, ms; the int before the medal int), the gold targets are not: no game data table here holds
+              them (searched the engine, research_notes, research/, the hash database), and the game-written golds
+              only give times under a target, not the target. They agree with the player's list (below): SARC0001
+              has the Gellhorn Raceway trial at silver with 202992 (3:22.992 > 3:15), SARC0000 (2) the Gellhorn drag
+              strip at silver with 11196 (> 11.000), in ms. So no best time is written; the page
+              tells players that a slower finished run lowers the medal again. The player's targets (#278, a
+              cross-check only, not game data): Ambrosia Raceway Trial 15.000, Boone Speedway Trial 21.000, Gellhorn
+              Dragway Trial 11.000, Kalaga Cycling Trial 1:05.000, Gellhorn Raceway Trial 3:15.000. A game data
+              source for them (or one save per challenge with a run exactly at the target) would let 'full' write a
+              best time at the target where the save's own is 0 or slower.
 
 SHOOTING RANGE GOLD MEDALS 0/42 (shootingranges; verified against VIC's genuine completion)
   courses     griffin<3point|hook|loop>range x beginner/intermediate/advanced, griffin<compound|maze|villa>range x
@@ -195,7 +209,8 @@ SHOOTING RANGE RECORDS (ContentPools ba7a26ca, 1.51.0; from pull request #128 by
               gold medal on the map (3-Point Range: Beginner, Intermediate and Advanced), while the gun shop still had
               the Griffin exclusive Pocketblast DSG locked ("Get gold in all Griffin ranges"). So the page says: the
               range rewards (the exclusive guns and the silver and gold finishes) unlock in the game once a challenge
-              is started at each range, even a failed one; a range never opened gets no medals until it is opened once
+              is started at each range and quit or finished, even a failed one, each range's own rewards one range
+              at a time (1.61.0, GitHub #378); a range never opened gets no medals until it is opened once
               and the line applied again.
   refused     from the same pull request: removing dnf/failed pairs (the 100% saves keep them), creating a range's pool
               the game hasn't made, and rewriting the whole ContentPools text.
@@ -562,7 +577,13 @@ RACE_CHALLENGES = ((0x5f1c728d, None), (0x751cc590, None), (0x83bc934e, None), (
 # reads (tested on a PS5 for this challenge).
 RACE_MEDAL_INT = {0x5f1c728d: 0xe833ba3a, 0x9caae678: 0xe12a0d32, 'gellhornracewayambienttimetrial': 0x7cb93563,
                   'gellhornracewaydragstrip': 0xc346c9d9, 'mudclubairtime': 0xc36ba446, 'mudclubhillclimb': 0xb0084465,
-                  'mudclubswamprun': 0x1374efb3, 'mudclubdragstrip': 0x6b2c8da5}
+                  'mudclubswamprun': 0x1374efb3, 'mudclubdragstrip': 0x6b2c8da5,
+                  # 1.69.0 (GitHub #750, Ischke): two of the five the comment above calls unknown, BMX and Motocross,
+                  # written and seen in the game on an Xbox. The other three keys are known too ('mountkalagadownhillmtb'
+                  # 0x2f4e0ec7, Boone 0x751cc590: 0x289f2ec7, Ambrosia 0x83bc934e: 0xead62c4b: in saves here that the
+                  # game wrote, the best time or score equals the stats' and the medal is one below highestmedal), but
+                  # nobody has written one and looked in the game yet, so they are left as they are.
+                  'hamletbackyardbmx': 0x882791b3, 0x5d16f293: 0x472b6791}
 MEDAL_INT_GOLD = 3
 
 RANGE_TIERS = ('beginner', 'intermediate', 'advanced', 'master')
@@ -609,6 +630,12 @@ UNLOCKS = tuple([('unlock_arcade_%s_unlocked' % x, 'videogames') for x in ARCADE
                 + [('unlock_race_challenge_%s' % x, 'racechallenges') for x in RACE_CHALLENGE_UNLOCKS]
                 + [('unlock_story000_drone_racing_payment_%s_paid' % x, 'drones') for x in DRONE_FEES])
 UNLOCK_NAME = {fl.h(n): n for n, _ in UNLOCKS}
+# GitHub #278 (1.69.0, Ischke): the race challenges' reward, the red LED headlights, is an entry of the same lists whose
+# name isn't known. Every save here has it locked, golds or not, so the gold edit alone never gave it. state | 2 unlocked
+# them on an Xbox and the game kept the bit through its own saves. Raised only with the race challenges' 'full' write
+# (all at gold), never by the extra 'unlocks'.
+RED_HEADLIGHTS = 0xcbb3299d
+REWARD_NAME = {RED_HEADLIGHTS: 'red_led_headlights'}
 
 # EXTRAS: key, label, line pulled in at 'full', confidence (only 'unlocks' is written; see EXTRAS in the docstring)
 EXTRAS = (
@@ -1434,10 +1461,11 @@ def _raise_unlocks(b, ids):
     found2, _ = weaponunlocks._lists(fl.Save(out))
     if any(found2[u][2] != old | UNLOCKED for u, (_, _, old) in todo.items()):
         raise fl.FeatureError('verify_failed')
+    names = {**UNLOCK_NAME, **REWARD_NAME}
     return out, [{'what': 'unlocks', 'label': 'Activity menus unlocked', 'from': '', 'to': len(todo),
-                  'ids': {fl.hexid(u): UNLOCK_NAME[u] for u in todo},
+                  'ids': {fl.hexid(u): names[u] for u in todo},
                   'states': {fl.hexid(u): [old, old | UNLOCKED] for u, (_, _, old) in todo.items()},
-                  'unlisted': [UNLOCK_NAME[u] for u in ids if u not in found]}]
+                  'unlisted': [names[u] for u in ids if u not in found]}]
 
 
 # ---------------------------------------------------------------------------------------------- mirrors
@@ -1605,6 +1633,8 @@ def apply(b, choice=None):
     if records:
         _verify_records(out, expect, pools)
     ids = [fl.h(n) for n, line in UNLOCKS if 'unlocks' in extras or (line in keys and levels.get(line) == 'full')]
+    if 'racechallenges' in keys and levels.get('racechallenges') == 'full':
+        ids.append(RED_HEADLIGHTS)
     if ids:
         try:
             out, ulog = _raise_unlocks(out, ids)

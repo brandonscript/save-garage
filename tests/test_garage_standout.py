@@ -206,8 +206,8 @@ class Standout(unittest.TestCase):
         self.assertLessEqual(files, names)                            # no capture without a recipe
         self.assertEqual(len(files), 53)                              # the Firebug Dominator has none yet
         rows = {(r['model'], r['preset']): r['image'] for r in self.garage['standouts']}
-        # 53 captures on disk, less the two wrong-facing ones that are not offered (GitHub #228)
-        self.assertEqual(sum(1 for x in rows.values() if x), 53 - len(standout.WRONG_FACING_CAPTURES))
+        # 53 captures on disk, less the two wrong-facing ones (GitHub #228) and the old Charred Toros (#766)
+        self.assertEqual(sum(1 for x in rows.values() if x), 53 - len(standout.WRONG_FACING_CAPTURES) - len(standout.OLD_CAPTURES))
 
     def test_wrong_facing_captures_fall_back_to_the_render(self):
         # The two captures shot from the car's right (GitHub #228): their files are on disk, but picture() returns None
@@ -226,7 +226,7 @@ class Standout(unittest.TestCase):
             'Standout vehicles',
             'The game’s standout looks of ordinary cars, each with its own parts and wheels, from DKSus17’s research.',
             'Each recipe is checked before anything is written, and each car goes in without a tracker, into a free spot of a garage you already own.',
-            'Police standouts are under Police & emergency.',
+            'The police standouts (Law & Order) are under Police & emergency.',
             'Tested on a PS5 by DKSus17 ({0} December {1}, firmware {2}): all of these loaded, worked and stayed after saving and reloading, added by an earlier Save Garage.',
             'This version adds them the same way but without a tracker, which a PS5 has not shown yet.',
             'Photos by DKSus17.',
@@ -250,7 +250,7 @@ class Standout(unittest.TestCase):
             self.assertIn(s.split('{')[0], app)
             self.assertNotIn('—', s)
         files = sorted((ROOT / 'ui' / 'i18n').glob('*.json'))
-        self.assertEqual(len(files), 14)
+        self.assertEqual(len(files), 15)
         for f in files:
             d = json.loads(f.read_text(encoding='utf-8'))
             for s in en:

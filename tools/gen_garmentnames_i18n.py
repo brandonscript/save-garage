@@ -20,9 +20,9 @@ THE NAMES
   text. A name is "Name (Variant)", the variant left out where it is the name, exactly as the English names of
   garmentnames.py and gamenames.py are made (the English tables reproduce every one of them; checked here).
   ITEMS holds every item of the item database whose name label is a clothing, cosmetic or phone text (the wardrobe's
-  items), TEXT the labels' text per language. The game ships no Dutch, Arabic or Turkish text: the page shows the game's English
-  names there, as the game itself does for those players, and translates only Save Garage's own descriptive names
-  (DESC).
+  items), TEXT the labels' text per language. The game ships no Dutch, Arabic, Turkish or Vietnamese text: the page
+  shows the game's English names there, as the game itself does for those players, and translates only Save Garage's
+  own descriptive names (DESC).
   A name the game ships under an item's model ("Senator Mask") or as a colour in brackets ("Dress trousers (Black
   Satin)") is Save Garage's choice of item but the game's text: a garmentnames.LABELS entry that isn't 'game' and whose
   English is the text of a label of the English tables resolves through that label (OWN), and so does the colour in
@@ -47,7 +47,7 @@ TABLES = ('idb_clothing', 'idb_cosmetic', 'idb_phone_mod')
 # the page's languages (ui/i18n.js) -> the game's text tables; None: the game has no text in that language
 LANGS = {'de': 'german', 'nl': None, 'fr': 'french', 'es': 'spanish', 'pt-BR': 'brazilian', 'it': 'italian',
          'pl': 'polish', 'ru': 'russian', 'ar': None, 'ja': 'japanese', 'ko': 'korean', 'zh-CN': 'chinesesimp',
-         'zh-TW': 'chinesetrad', 'tr': None}
+         'zh-TW': 'chinesetrad', 'tr': None, 'vi': None}
 
 
 def read_tables(folder):
@@ -71,9 +71,12 @@ def split_colour(words):
 
 def descriptive():
     """Save Garage's own English names to translate: the non-game words of garmentnames.LABELS (a 'colour' entry's words
-    outside the brackets) and the type words."""
+    outside the brackets) and the type words. The NPC-only display names kept in English (garmentnames.NPC_ENGLISH_ONLY:
+    the hairstyles and character chains other characters wear) are left out, as the try-on pieces are."""
+    keep_english = getattr(garmentnames, 'NPC_ENGLISH_ONLY', frozenset())
     return sorted({split_colour(v[0])[0] if v[4] == 'colour' else v[0]
-                   for v in garmentnames.LABELS.values() if v[4] != 'game'} | set(IC.TYPES.values()))
+                   for h, v in garmentnames.LABELS.items() if v[4] != 'game' and h not in keep_english}
+                  | set(IC.TYPES.values()))
 
 
 def own_labels(rel, en):
@@ -159,12 +162,12 @@ DISPLAY ONLY, like garmentnames.py: names for people to read and search. Nothing
 them.
 
 LANGS: the page's language -> the game's text tables it comes from; None: the game ships no text in it (Dutch, Arabic,
-  Turkish), so the game's English names stay, as the game shows them to those players.
+  Turkish, Vietnamese), so the game's English names stay, as the game shows them to those players.
 ITEMS: item hash -> [name label, variant label or None], the same labels in every language.
 OWN: item hash -> [name label or None, colour label or None] for Save Garage's own names (garmentnames.LABELS entries
   that aren't 'game') that are the game's text all the same: a garment model's name ("Senator Mask"), or a colour in
   brackets ("Dress trousers (Black Satin)", the words outside them from DESC). Where the game ships no text (Dutch,
-  Arabic, Turkish) the game's English stays, as for the game's names.
+  Arabic, Turkish, Vietnamese) the game's English stays, as for the game's names.
 TEXT: language -> {label: text}.
 DESC: language -> {English: translation} for Save Garage's own descriptive names (garmentnames.LABELS words that aren't
   the game's text, and itemcatalog.TYPES), translated with the page's translation tooling.
