@@ -29,6 +29,10 @@ STAMP_RE = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}_[0
 OP_RE = re.compile(r'[0-9a-f]{32}')             # a send's or restore's folder in xbox-cloud/transfers
 KEPT_ID_RE = re.compile(r'd-(%s)|t-(%s)' % (STAMP_RE.pattern, OP_RE.pattern))
 KEPT_MAX = 200                                  # backups Restore an older save lists at most (the newest)
+# How long to wait on the backup-directory picker (choose_backup). The dialog is shown owned and top-most now, so this
+# is only a safety net for a dialog that could not be shown at all; GitHub #479 saw a hidden dialog hang the backup for
+# the whole of the old 300 s. A dialog the person is actually using is theirs to take as long as they like within this.
+BACKUP_DIALOG_SECONDS = 180
 
 
 def cloud_time(value):
@@ -392,7 +396,7 @@ class Controller:
                 if slot['modified']:
                     raw = X.encode((Path(context['session']) / 'edited' / slot['inner']).read_bytes(),
                                    safe_file(self.batch, save['original']).read_bytes(), keys, version=X.XBOX)
-                elif written.is_file() and base.is_file() and sha(data.read_bytes()) == written.read_text('ascii').strip():
+                elif written.is_file() and base.is_file() and sha(data.read_bytes()) == written.read_text('utf-8').strip():
                     raw = base.read_bytes()             # the edits were undone: the save it opened with
                 else:
                     continue
@@ -401,7 +405,7 @@ class Controller:
                     safe_file(self.batch, save['headerPath']).write_bytes(X.save_game_header(raw))
                 if base.parent.is_dir():
                     if slot['modified']:
-                        written.write_text(sha(raw), 'ascii')
+                        written.write_text(sha(raw), 'utf-8')
                     else:
                         written.unlink(missing_ok=True)
         # The operations page also allows prepared ASAVs in the editable directory. Validate every changed
@@ -730,7 +734,7 @@ class Controller:
                     raw = safe_file(self.batch, s['dataPath']).read_bytes()
                     written = Path(context['session']) / BASE_DIR / (edited[s['container']] + '.written') if s['container'] in edited else None
                     if raw != safe_file(self.batch, s['original']).read_bytes() or \
-                            (written and not (written.is_file() and written.read_text('ascii').strip() == sha(raw))):
+                            (written and not (written.is_file() and written.read_text('utf-8').strip() == sha(raw))):
                         out.append(s['container'])
                 self._pending = (key, out)
             return list(self._pending[1])
@@ -746,19 +750,42 @@ class Controller:
         if not self.batch:
             raise ToolError('xbox_no_download')
         self.prepare_edits()
-        script = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-                  "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; "
-                  "$d.Description='Choose a backup directory'; if($d.ShowDialog() -eq 'OK'){[Console]::Write($d.SelectedPath)}")
-        from .native_bridge import powershell
-        result = subprocess.run([powershell(), '-NoProfile', '-STA', '-Command', script],
-                                capture_output=True, text=True, encoding='utf-8', timeout=300, creationflags=self.app.NOWIN)
-        if result.returncode:
-            raise ToolError('xbox_folder_failed')
-        if not result.stdout.strip():
+        chosen = self._ask_backup_dir()
+        if chosen is None:
             self.app.stage('xbox_backup_cancelled')
             return
-        self.exported = workspaces.copy_workspace(self.batch, Path(result.stdout.strip()) / stamp())
+        self.exported = workspaces.copy_workspace(self.batch, Path(chosen) / stamp())
         self.app.stage('xbox_backup_saved')
+
+    def _ask_backup_dir(self):
+        """The backup-directory picker, owned by a top-most window so it comes to the front whether or not Save Garage
+        is running elevated, instead of opening hidden behind the app window. Returns the chosen directory, or None
+        when the person cancelled; raises xbox_folder_failed if the dialog could not be shown.
+
+        GitHub #479: the old picker was a FolderBrowserDialog with no owner, so Windows left it behind the WebView
+        window (which WebView2 keeps in front, worse under Run as administrator). Nobody saw it, so it sat until the
+        300 s timeout and the backup failed with a raw TimeoutExpired. This gives it a top-most, off-screen owner form
+        in the same process (so it shares Save Garage's elevation) to raise it to the foreground, the way the page's own
+        choosers get a front-most owned dialog from the app window (filepick), and turns a dialog that cannot be shown
+        into a clear failure instead of a long hang."""
+        script = ("[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+                  "Add-Type -AssemblyName System.Windows.Forms; "
+                  "$owner=New-Object System.Windows.Forms.Form; $owner.StartPosition='Manual'; "
+                  "$owner.Left=-32000; $owner.Top=-32000; $owner.Width=1; $owner.Height=1; "
+                  "$owner.ShowInTaskbar=$false; $owner.TopMost=$true; $owner.Show() | Out-Null; $owner.Activate(); "
+                  "$d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Choose a backup directory'; "
+                  "$r=$d.ShowDialog($owner); $owner.Close(); "
+                  "if($r -eq 'OK'){[Console]::Write($d.SelectedPath)}")
+        from .native_bridge import powershell
+        try:
+            result = subprocess.run([powershell(), '-NoProfile', '-STA', '-Command', script],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8',
+                                    timeout=BACKUP_DIALOG_SECONDS, creationflags=self.app.NOWIN)
+        except subprocess.TimeoutExpired:
+            raise ToolError('xbox_folder_failed') from None
+        if result.returncode:
+            raise ToolError('xbox_folder_failed')
+        return result.stdout.strip() or None
 
     def open_folder(self, which):
         """Open the download (or backup) folder in the computer's file manager. If the folder was moved, cleaned up

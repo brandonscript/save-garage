@@ -259,7 +259,7 @@ class SendBackNotice(unittest.TestCase):
              'The folder didn’t open', 'Save Garage couldn’t open a window for it on this computer. Your saves are still there.',
              'Open Show details and copy the folder’s path.', 'Paste it into your file manager’s address bar.',
              'Not decrypted yet', 'The folder is open in a new window.',
-             'This download isn’t decrypted yet. Its original save is safe in its folder on this computer. To edit it, find the PS5 it came from on the Connect step, then open the download from this list.',
+             'This download isn’t decrypted yet. Its original save is safe in its folder on this computer. Retry decrypting it here, without your PS5.',   # retrydec-161
              'Every download is kept in this folder, from every PS5, also after a restart:',
              'Your downloads are safe on this computer.',
              'Save Garage keeps every download, from every PS5, even after a restart. You don’t need to find your PS5 to open one.',
@@ -277,7 +277,7 @@ class SendBackNotice(unittest.TestCase):
         self.assertLess(notice, delete)
         self.assertIn("st.backupReady !== true || !prepReady(st) ? '' : sendSafeNotice()", view)   # 1.57.0: and the save ready (encfirst-157)
         # the delete step is drawn only once the notice is ticked and the backup is checked
-        self.assertIn("st.backupReady !== true || !prepReady(st) || !S.sendSafe) ? '' : `<div class=\"st3-steps\">", view)
+        self.assertIn("st.backupReady !== true || !prepReady(st) || !S.sendSafe) ? '' : `${gsDeleteWarn()}<div class=\"st3-steps\">", view)
         self.assertIn("data-act=\"upload\" ${sendReady(st) ? '' : 'disabled'}", view)
         self.assertIn('const sendReady = st => (S.deleted || S.overwrite) && prepReady(st) && S.sendSafe && !running() && !keyBlock(st);', UI)
 
@@ -311,7 +311,7 @@ class SendBackNotice(unittest.TestCase):
         self.assertIn("if (st.console && !offlineId(id)) {", UI)            # another PS5's download opens as files
 
     def test_new_strings_in_all_thirteen_languages_without_em_dash(self):
-        self.assertEqual(len(sorted(I18N.glob('*.json'))), 14)
+        self.assertEqual(len(sorted(I18N.glob('*.json'))), 15)
         for code in LANGS:
             d = json.loads((I18N / (code + '.json')).read_text(encoding='utf-8'))
             for text in self.NOTICE + self.AFTER_FAIL + self.OTHER:
