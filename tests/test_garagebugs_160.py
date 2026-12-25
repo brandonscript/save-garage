@@ -300,7 +300,12 @@ class Page(unittest.TestCase):
 
     # 7
     def test_remove_a_garage_and_tracker_boxes_reach_the_draft(self):
-        self.assertIn('|| el.dataset.gaUnown !== undefined || el.dataset.gaUntrackBox !== undefined) onGarage(el);', APP)
+        # the single click dispatch into onGarage (the Garage draft); 1.67.0 added more boxes after gaUntrackBox
+        # (gaGiveStory, gaRecover, gaPickPspec), so Remove a garage and Also remove its tracker must still be in it
+        i = APP.index(') onGarage(el);')
+        cond = APP[APP.rindex('if (', 0, i):i]
+        self.assertIn('el.dataset.gaUnown !== undefined', cond)
+        self.assertIn('el.dataset.gaUntrackBox !== undefined', cond)
 
     def test_ticked_properties_stay_put(self):
         self.assertIn("S.ga.propStay?.has(p.id)", APP)
@@ -332,7 +337,7 @@ class Page(unittest.TestCase):
             self.assertIn(k, APP)
             self.assertNotIn('—', k)
         files = sorted((ROOT / 'ui' / 'i18n').glob('*.json'))
-        self.assertEqual(len(files), 14)
+        self.assertEqual(len(files), 15)
         for f in files:
             d = json.loads(f.read_text(encoding='utf-8'))
             for k in keys:

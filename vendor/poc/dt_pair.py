@@ -32,6 +32,12 @@ POWER_BODY_SIZE = 88
 # Save Garage Pairing on the PS5 again, for keyRetry seconds in all. Keys that took KEY_SLOW seconds or more were slow.
 KEY_SLOW = 3.0
 KEY_RETRY_WINDOW = 180
+# The error line's last words: the PS5 asked where to connect but its TCP connection never came (GitHub #333), or any
+# other end of a pairing
+NOT_CONNECTED_HINT = ("Usually this computer's firewall or the network blocks it: allow Save Garage in the firewall for "
+                      "the active network (on Windows, the Private profile), keep the PS5 and this computer on the same "
+                      "router, and use no guest Wi-Fi or VPN.")
+CHECK_HINT = "Check the PS5, your network, and this computer's firewall."
 
 
 class KeysLate(Exception):
@@ -70,6 +76,137 @@ def local_ipv4_for(ps5_ip):
         raise OSError("no local IPv4 route to the selected PS5")
     return address
 
+
+# Container, VM and VPN adapter names, the Windows friendly names (substrings) and the Linux interface names (prefixes;
+# the same set dt_source.VIRTUAL_ADAPTERS lists). The PS5 is never reached through one of these (GitHub #333: a Windows
+# PC with WSL's vEthernet and VMware adapters had the routing table hand back a virtual adapter on another subnet, which
+# the console could not reach), so its address is not advertised to the console when a physical LAN or Wi-Fi adapter can.
+_VIRTUAL_ADAPTER_WORDS = ("vethernet", "wsl", "hyper-v", "hyperv", "vmware", "virtualbox", "virtual machine", "vbox",
+                          "loopback pseudo", "bluetooth network", "tailscale", "zerotier", "wireguard")
+_VIRTUAL_ADAPTER_PREFIXES = ("docker", "br-", "virbr", "veth", "vmnet", "vboxnet", "lxcbr", "lxdbr", "podman", "cni",
+                             "tun", "tap", "wg", "zt")
+
+
+def is_virtual_adapter(name):
+    """Whether an adapter name looks like a container, VM or VPN adapter the PS5 cannot be reached through."""
+    low = (name or "").lower()
+    return low.startswith(_VIRTUAL_ADAPTER_PREFIXES) or any(word in low for word in _VIRTUAL_ADAPTER_WORDS)
+
+
+def _advertisable(ip):
+    """Whether an IPv4 address can be given to the PS5 to connect back to: a real LAN address, not loopback (127.x),
+    link-local/APIPA (169.254.x), the unspecified 0.0.0.0, a multicast or a reserved one. A private LAN address
+    (192.168.x, 10.x, 172.16-31.x) is advertisable: that is the normal case, the address the PS5 is told to dial."""
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except (ipaddress.AddressValueError, ValueError):
+        return False
+    return not (addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast or addr.is_reserved)
+
+
+def local_candidates():
+    """[(adapter name, IPv4 address, netmask)] this computer has, loopback left out; [] when the interfaces can't be
+    read. The same getifaddrs()/psutil source the send-back uses (vendor/poc/dt_source.py)."""
+    try:
+        if os.environ.get("SAVEGARAGE_NETIFS") == "1" or sys.platform in ("android", "ios"):
+            import netifs
+            groups = netifs.addresses()
+        else:
+            import psutil
+            groups = psutil.net_if_addrs()
+    except (ImportError, OSError, ValueError):
+        return []
+    found = []
+    for name, rows in groups.items():
+        for a in rows:
+            if a.family == socket.AF_INET and a.address and _advertisable(a.address):
+                found.append((name, a.address, a.netmask))
+    return found
+
+
+def choose_bind_ip(candidates, ps5_ip, routed_ip):
+    """Pick the local IPv4 address to advertise to the PS5 for its connect-back, and say why. Pure and offline-testable.
+
+    candidates: [(adapter name, IPv4, netmask)] this computer has (loopback left out). routed_ip: the address the
+    routing table would send toward ps5_ip (local_ipv4_for), or None when it is not known.
+
+    The PS5 reaches this computer only on an adapter whose own IPv4 network contains the console, so an adapter on the
+    console's subnet wins (GitHub #333). Otherwise the routing table's answer stands, as before, unless that answer is a
+    clearly virtual adapter and a physical LAN or Wi-Fi adapter is there to use instead. Returns (address, reason)."""
+    try:
+        console = ipaddress.IPv4Address(ps5_ip)
+    except (ipaddress.AddressValueError, ValueError):
+        console = None
+    # Never advertise a loopback/link-local address to a PS5 that is itself on a real LAN (GitHub #333/#466: a real
+    # console is never at 127.x or 169.254.x, so such an address can only be an unreachable virtual/APIPA one). When the
+    # console IS loopback/link-local (a same-machine test or a direct-cable APIPA link) that family is how it is reached,
+    # so the guard stands down and the routing table's answer is kept.
+    real_console = _advertisable(ps5_ip)
+    if routed_ip and real_console and not _advertisable(routed_ip):
+        routed_ip = None
+    if real_console:
+        candidates = [row for row in candidates if _advertisable(row[1])]
+    on_subnet = []
+    if console is not None:
+        for name, ip, mask in candidates:
+            if not mask:
+                continue
+            try:
+                network = ipaddress.ip_network("%s/%s" % (ip, mask), strict=False)
+            except ValueError:
+                continue
+            if console in network:
+                on_subnet.append((name, ip))
+    if on_subnet:
+        physical = [row for row in on_subnet if not is_virtual_adapter(row[0])]
+        pool = physical or on_subnet
+        for name, ip in pool:                   # keep the routing table's own answer when it too is on the subnet
+            if ip == routed_ip:
+                return ip, "on the PS5's subnet, via %s" % name
+        name, ip = pool[0]
+        return ip, "on the PS5's subnet, via %s" % name
+    # no adapter is on the console's subnet: the routing table's answer stands, unless it is a virtual adapter and a
+    # physical adapter can be used instead
+    if routed_ip:
+        routed_name = next((name for name, ip, _ in candidates if ip == routed_ip), None)
+        if routed_name is None or not is_virtual_adapter(routed_name):
+            return routed_ip, "the route toward the PS5"
+        physical = [(name, ip) for name, ip, _ in candidates if not is_virtual_adapter(name)]
+        if physical:
+            name, ip = physical[0]
+            return ip, "the route toward the PS5 was the virtual adapter %s, used %s instead" % (routed_name, name)
+        return routed_ip, "the route toward the PS5"
+    physical = [(name, ip) for name, ip, _ in candidates if not is_virtual_adapter(name)]
+    if physical:
+        name, ip = physical[0]
+        return ip, "the only physical adapter, %s" % name
+    if candidates:
+        return candidates[0][1], "the only adapter, %s" % candidates[0][0]
+    raise OSError("no local IPv4 address to advertise to the PS5")
+
+
+def choose_local_ipv4(ps5_ip):
+    """The local IPv4 address advertised to the PS5 for its connect-back, with the reason, from this computer's adapters
+    and the routing table (choose_bind_ip)."""
+    try:
+        routed = local_ipv4_for(ps5_ip)
+    except OSError:
+        routed = None
+    return choose_bind_ip(local_candidates(), ps5_ip, routed)
+
+
+def _recv_discovery(sock, default_ip, pinned):
+    if hasattr(sock, "recvmsg") and hasattr(socket, "IP_PKTINFO"):
+        pkt, anc, _, addr = sock.recvmsg(4096, 1024)
+        if not pinned:
+            for lvl, ctype, cdata in anc:
+                if lvl == socket.IPPROTO_IP and ctype == socket.IP_PKTINFO and len(cdata) >= 12:
+                    dst = socket.inet_ntoa(cdata[8:12])
+                    if dst and not dst.startswith(("0.", "127.", "255.")):
+                        return pkt, addr, dst
+        return pkt, addr, default_ip
+    pkt, addr = sock.recvfrom(4096)
+    return pkt, addr, default_ip
 
 def discovery_reply(command, bind_ip, system_version, command_port):
     common = (
@@ -274,7 +411,9 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
     ps5_ip, host_id, system_version, oracle_host, oracle_port, destination, duration = validate_options(options)
     discovery_port, command_port = listen_ports(options, discovery_port, command_port)
     fallback_after = None if options.get("announce") else announce_after(options)
-    bind_ip = bind_ip or local_ipv4_for(ps5_ip)
+    bind_reason = None
+    if not bind_ip:                             # a pinned bind_ip (a helper or a test) still wins; otherwise choose it
+        bind_ip, bind_reason = choose_local_ipv4(ps5_ip)
     started = time.monotonic()
     deadline = started + duration
     try:
@@ -284,9 +423,12 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery, \
          socket.socket(socket.AF_INET, socket.SOCK_STREAM) as command:
         discovery.bind(("0.0.0.0", discovery_port))
+        if hasattr(socket, "IP_PKTINFO"):
+            try: discovery.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
+            except OSError: pass
         # macOS lets a normal user bind ports below 1024 only on the wildcard
         # address. The accept loop below already drops non-PS5 peers.
-        command.bind(("0.0.0.0" if sys.platform == "darwin" else bind_ip, command_port))
+        command.bind((bind_ip if options.get("bindIp") else "0.0.0.0", command_port))
         command.listen(1)
         drop_privileges_from_environment()
         announcers = []
@@ -302,8 +444,13 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
                 start_announcing()
                 emit("status", message=f"Announcing Save Garage Pairing to the PS5 (TCP {command_port}, UDP {discovery_port}).")
             emit("status", message="Pairing listener ready. Select Save Garage Pairing on the PS5.")
+            if bind_reason:
+                emit("status", message=f"Save Garage will tell the PS5 to connect back to {bind_ip} ({bind_reason}).")
             searched = False
             fallback_said = False
+            # GitHub #333: the PS5's "where do I connect" request (LAUNCH4) and its TCP connection, for the Pair step's
+            # details and the timeout's text: LAUNCH4 lost, or answered with the TCP connection never arriving
+            asked = asked_said = reached = False
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -325,12 +472,13 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
                 for ready in readable:
                     if ready is discovery:
                         try:
-                            packet, address = discovery.recvfrom(4096)
+                            packet, address, reply_ip = _recv_discovery(discovery, bind_ip, options.get("bindIp"))
                         except ConnectionResetError:    # Windows: an announcement's "port unreachable" (send_past_resets)
                             continue
                         if address[0] != ps5_ip:
                             continue
-                        reply = discovery_reply(packet.split(b" ", 1)[0], bind_ip, system_version, command_port)
+                        request = packet.split(b" ", 1)[0]
+                        reply = discovery_reply(request, reply_ip, system_version, command_port)
                         if reply is not None:
                             send_past_resets(discovery, reply, address)
                             if not searched:
@@ -342,9 +490,18 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
                                     # its searches arrive: they are answered as before, the announcing isn't needed
                                     for stop, _ in announcers:
                                         stop.set()
+                            if request == b"LAUNCH4":
+                                asked = True
+                                if not asked_said:      # once a try: the PS5 may ask more than once
+                                    asked_said = True
+                                    # no "connected" here: job_pair moves to pair_reading on a status line with it
+                                    emit("status", message=f"PS5 asked where to connect; Save Garage Pairing answered "
+                                                           f"{reply_ip}, TCP {command_port}. Waiting for the PS5 to "
+                                                           f"connect on TCP {command_port}.")
                     else:
                         client, address = command.accept()
                         if address[0] == ps5_ip:
+                            reached, asked_said = True, False
                             for stop, _ in announcers:  # the PS5 found us: no more answers to its ports while it talks
                                 stop.set()
                         try:
@@ -378,6 +535,9 @@ def pair(options, discovery_port=1006, command_port=1004, bind_ip=None):
     raise TimeoutError("pairing timed out before the PS5 request arrived; "
                        + ("the PS5's search reached this computer" if searched
                           else "no search from the PS5 reached this computer")
+                       + (f"; the PS5 connected to this computer on TCP {command_port}" if reached
+                          else f"; the PS5 asked where to connect but never connected to this computer on TCP {command_port}"
+                          if asked else "; the PS5 never asked where to connect" if searched else "")
                        + (f"; Save Garage announced itself to the PS5 at {ps5_ip} from {bind_ip}" if announcers else ""))
 
 
@@ -390,7 +550,8 @@ def main():
         # Do not print the console request, pairing prefix, or account identifier.
         # A timeout's own text says only how far the PS5 got (1.56.0), so it goes in the details.
         why = f": {exc}" if isinstance(exc, TimeoutError) and str(exc).startswith("pairing timed out") else ""
-        emit("error", message=f"Pairing stopped ({type(exc).__name__}{why}). Check the PS5, network, and oracle.")
+        emit("error", message=f"Pairing stopped ({type(exc).__name__}{why}). "
+                              + (NOT_CONNECTED_HINT if "never connected to this computer" in why else CHECK_HINT))
         raise SystemExit(1)
 
 

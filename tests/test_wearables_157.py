@@ -61,7 +61,8 @@ ARMOUR = {'lucia': {'aa9decef': 'Body Armor (Black)', '4f08b5c2': 'Body Armor (B
 BROWN = {'lucia': 0x4f08b5c2, 'jason': 0xcf6b169f}
 
 # #4-#8: the try-on kits, by kind
-KITS = [p for p in P.PIECES if p['trunk'] and p['sub'] not in ('masks', 'bags')]
+KITS = [p for p in P.PIECES if p['trunk'] and p['sub'] not in ('masks', 'bags') and p['id'] not in P.CHAIN_IDS]
+# the 1.64.0 character chains (P.CHAIN_IDS) are also trunk neck pieces; they are pinned in test_chains_164, not here
 KIND = {'hats': r'^hat(cowboy|fedora)_', 'neckwear': r'^neckwear[a-z]+_', 'glasses': r'^shadesnovelty_', 'wrist': r'^watchcrowex_',
         'neck': r'^necklaceriviere_'}
 
@@ -211,7 +212,7 @@ class VestColours(unittest.TestCase):
 
     def test_the_colours(self):
         for who, body in BODY.items():
-            self.assertEqual(PL.VESTS[who], {fl.joaat('garment_s01_armortorsomilitary_%s_000_%03d' % (body, n)) for n in (1, 2, 3, 4)})
+            self.assertEqual(PL.VESTS[who], {fl.joaat('garment_s01_armortorsomilitary_%s_000_%03d' % (body, n)) for n in range(1, 9)})
             self.assertIn(PL.VEST[who], PL.VESTS[who])
         self.assertIn(0x39fc8baa, PL.VESTS['lucia'])            # a vest she bought in Earthy Green is hers, though not offered
 
@@ -350,7 +351,7 @@ class Page(unittest.TestCase):
         self.assertIn('const kitHit = !maskHit && oeKitTrunk(s.file, kits);', APP)
 
     def test_new_text_in_every_language(self):
-        self.assertEqual(len(LANGS), 14)
+        self.assertEqual(len(LANGS), 15)
         for lang, d in LANGS.items():
             with self.subTest(lang):
                 for k in ('Neckwear', P.KIT_TIP):
