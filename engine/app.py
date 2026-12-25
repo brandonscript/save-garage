@@ -8,23 +8,32 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, quote, unquote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import textcodecs  # noqa: F401  (first: Python's text codecs, before any thread; GitHub #767)
 import money, garlic, garlicstats, savedit, updater, slotreuse, savetimes, gtatitles, drafts, slotnotes
 import removedsaves
 import poolrouting
+import velocity
 import winpath
 import saveline
 import winfirewall
 import stdfds
 import sendtool
+import privports
 import models3d
+import assetcache
 import pagecheck
 import assetgrant
+import keepawake
+import bootstrap
 
 MAX_RECOVERY = 32 * 1024 * 1024
 # secapp-160: the largest request body taken at all (the biggest upload is encsave.MAX_UPLOAD, 192 MiB), and the largest
 # JSON one, so a request can't have the engine hold any number of bytes or wait for a body that has no length
 MAX_BODY = 256 * 1024 * 1024
 MAX_JSON_BODY = 64 * 1024 * 1024
+# The body types an HTML form can send. A JSON request with one of them is refused (H._no_form): the page and the
+# desktop apps send JSON as application/json, and the uploads are application/octet-stream
+FORM_TYPES = ('text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data')
 
 FROZEN = getattr(sys, 'frozen', False)
 # Desktop mode (packaged builds, or the portable launchers set SAVEGARAGE_DESKTOP=1): per-user data folder,
@@ -52,7 +61,7 @@ elif os.name == 'nt':
     GT_DIR = Path(os.environ.get('APPDATA', '')) / 'garlic-transfer'
 else:
     GT_DIR = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'garlic-transfer'
-VERSION = '1.60.1'
+VERSION = '1.69.1'
 # the 3D models' grant (engine/assetgrant.py, 1.57.0): asked of savegarage.dev's relay when the page first wants them
 ASSET_GRANTS = assetgrant.Grants(version=VERSION)
 # The ports the PS5's Data Transfer is offered when it pairs and when a save is sent back: TCP 1004 (control), TCP 1005
@@ -76,7 +85,11 @@ DT_ANNOUNCE = MAC or DT_PORTS['discovery'] != 1006 or os.environ.get('SAVEGARAGE
 # each announcement is a datagram to every port the PS5 may search from, every other second, which a security suite or
 # a router may take for a port scan. A Mac, a phone and Linux are as before (DT_ANNOUNCE_AFTER 0: no switch).
 DT_ANNOUNCE_AFTER = 10 if os.name == 'nt' and not DT_ANNOUNCE else 0
+FRESH_REVISION_SETTING = 'freshRevision'     # #319: edited saves get new PS5 save details (Experimental, off by default)
 REACH_OUT_SETTING = 'reachOut'
+# oldmacports-161 (GitHub #374): a Mac older than 10.14, where only root may bind the PS5's ports (1004 to 1006), and
+# Save Garage isn't root: the pairing's and the send-back's permission cards say so (state.oldMacPorts)
+OLD_MAC_PORTS = privports.old_mac_ports()
 # The data address a send-back gives the PS5, pinned (SAVEGARAGE_DT_ADVERTISE, an IPv4 or IPv6 literal: a LAN helper or a
 # relay in front of a phone, dev_scratch/research/nopc/04). Unset: dt_source finds this device's own address, as always.
 DT_ADVERTISE = os.environ.get('SAVEGARAGE_DT_ADVERTISE', '').strip()
@@ -111,6 +124,54 @@ SHELL = SHELL if re.fullmatch(r'[a-z][a-z-]{0,15}/[0-9][0-9.]{0,15}', SHELL) els
 CLOSED_PAGE = ('<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="dark"><title>Save Garage</title>'
                '<body style="font:16px system-ui,sans-serif;background:#100f27;color:#f8f0e8;margin:3em">'
                '<h1>This Save Garage page has closed</h1><p>Open Save Garage again from its app.</p></body>').encode('utf-8')
+# WEB-EDIT MODE (webedit-168, PROTOTYPE): SAVEGARAGE_WEBEDIT=1 turns the engine into a file-in, file-out editor for a
+# hosted browser deployment (savegarage.dev). It edits an ALREADY-DECRYPTED save the user uploads and hands the edited
+# save back; it NEVER pairs with a console, transfers over the network, signs in to GarlicSaves, runs save crypto, or
+# touches this machine's own files. Those surfaces are refused by webedit_blocked() below. The upload path is the
+# existing /api/local-open (open_decrypted, localEdit), the edit path is /api/patch, and the edited decrypted save goes
+# back out through the new GET /api/webedit/download. Multi-user isolation is a DEPLOY concern (one ephemeral instance
+# per session; see the build-plan note), not done here: this is the single-instance proof. Default (unset) is unchanged.
+WEBEDIT = os.environ.get('SAVEGARAGE_WEBEDIT') == '1'
+# In web-edit mode the engine is an upload, edit, download editor for an already-decrypted save, for a hosted public
+# deployment. The gate is an ALLOWLIST (webedit-168b): only the upload, the save-reading and edit endpoints, and the
+# edited-save download are reachable; EVERYTHING else under /api/ is refused with web_edit_disabled. That refuses, by
+# default, not only the console, network, GarlicSaves/Velocity, crypto and host-control endpoints but also the ones that
+# browse or manage THIS machine's own save files (the save library, history, backups, folder pickers), which a hosted
+# instance must never expose. WEBEDIT_BLOCK stays as a deny-first second layer so a dangerous path can never slip in
+# even if the allowlist is later widened by mistake. Static (non-/api) UI assets are always served. Default (unset) off.
+WEBEDIT_BLOCK = ('/api/pair', '/api/download', '/api/upload', '/api/send-prep', '/api/retry-decrypt', '/api/decrypt-slot',
+                 '/api/cloud-fix', '/api/signin', '/api/network', '/api/recover-slot', '/api/open-history', '/api/quit',
+                 '/api/xbox-cloud/', '/api/xbox/', '/api/platform/', '/api/vodka/', '/api/local-enc/', '/api/mymods/hq')
+# The only /api paths web-edit mode allows: the upload (local-open), ending the session (local-close), the edited bytes
+# (local-file, webedit/download), the edit and preview writes, and the save-data reads each editor tab needs. Exact
+# matches, plus a few safe families by prefix. Anything not here is refused. local-open is EXACT so local-open-folder,
+# local-reopen, local-delete (host filesystem) are NOT allowed; mymods/char and mymods/origwords are exact so mymods/hq
+# (the remote Save Garage HQ) is NOT allowed.
+WEBEDIT_ALLOW = frozenset((
+    '/api/state', '/api/drafts', '/api/slot', '/api/slot-note', '/api/savedata', '/api/world', '/api/teleport/ground',
+    '/api/completion', '/api/completion/reapply', '/api/progress-export', '/api/trophies', '/api/missions',
+    '/api/items', '/api/items/catalog', '/api/garments', '/api/garment-names', '/api/models3d', '/api/outfit-art',
+    '/api/outfit-editor', '/api/item-code', '/api/equip', '/api/story-hair', '/api/modded-looks', '/api/wardrobe-check',
+    '/api/garage', '/api/mymods/char', '/api/mymods/origwords', '/api/local-open', '/api/local-close', '/api/local-file',
+    '/api/preview', '/api/patch', '/api/patch-many', '/api/stash-edits', '/api/stunt-edits', '/api/cancel',
+    '/api/webedit/download', '/api/webedit/guide',
+))
+WEBEDIT_ALLOW_PREFIX = ('/api/charlooks/', '/api/garage/', '/api/outfit-art/', '/api/webedit/')
+
+
+def webedit_blocked(path):
+    """True when, in web-edit mode, this /api path must be refused (console, network, GarlicSaves, crypto or host)."""
+    return any(path == p or path.startswith(p) for p in WEBEDIT_BLOCK)
+
+
+def webedit_allowed(path):
+    """True when, in web-edit mode, this /api path is on the allowlist (the upload, edit and save-read endpoints)."""
+    return path in WEBEDIT_ALLOW or path.startswith(WEBEDIT_ALLOW_PREFIX)
+
+
+def webedit_refused(path):
+    """Web-edit gate: refuse any /api path that is on the deny-first list, or that is not on the allowlist."""
+    return path.startswith('/api/') and (webedit_blocked(path) or not webedit_allowed(path))
 # the page's own file types, named here rather than by the system's MIME table (Windows can map .js to text/plain, which
 # a module script with nosniff refuses)
 STATIC_TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json',
@@ -264,8 +325,14 @@ def garlic_usable():
 # its place in GarlicSaves' queue (the same job, checked until it is done) instead of failing after a few seconds, and a
 # download whose PS5 gave up on slow keys tries again by itself. config.json "queueWait": the most minutes to wait,
 # 0 for off (the waits before 1.57.0), null for no limit; QUEUE_WAIT_DEFAULT when it isn't set. garlic.Garlic.queue_wait.
+# nolimit-161: the default is no limit (it was 30 minutes, QUEUE_WAIT_OLD_DEFAULT). While GarlicSaves' free queue is
+# closed a save can wait longer than that, and 1.61.0 keeps the computer awake while it waits (engine/keepawake.py).
+# Before 1.61.0 picking 30 minutes left "queueWait" out of config.json, the same as never picking, so a config.json
+# without it now reads as no limit (the old default, never told apart from an explicit 30). From 1.61.0 every choice
+# made in the app is written, 30 and no limit included, so "queueWait" being there is the mark of a choice and is kept.
 QUEUE_SETTING = 'queueWait'
-QUEUE_WAIT_DEFAULT = 30
+QUEUE_WAIT_DEFAULT = None
+QUEUE_WAIT_OLD_DEFAULT = 30
 QUEUE_WAIT_MAX = 24 * 60
 
 
@@ -288,22 +355,20 @@ def apply_queue_wait():
 
 
 def queue_state():
-    """state.queueWait for the page (docs/API.md): {'on', 'minutes' (None: no limit), 'default'}."""
+    """state.queueWait for the page (docs/API.md): {'on', 'minutes' (None: no limit), 'default' (None: no limit)}."""
     m = queue_wait_minutes()
     return {'on': m != 0, 'minutes': m, 'default': QUEUE_WAIT_DEFAULT}
 
 
 def set_queue_wait(body):
-    """POST /api/queue/settings: {"minutes": 0 (off) | 1 to QUEUE_WAIT_MAX | null (no limit)}."""
+    """POST /api/queue/settings: {"minutes": 0 (off) | 1 to QUEUE_WAIT_MAX | null (no limit)}. Always written to
+    config.json (nolimit-161), the default too, so a choice stays the player's if the default changes again."""
     if 'minutes' not in body:
         raise ValueError('minutes must be given')
     m = body.get('minutes')
     if m is not None and (not isinstance(m, int) or isinstance(m, bool) or not 0 <= m <= QUEUE_WAIT_MAX):
         raise ValueError('minutes must be a whole number from 0 to %d, or null' % QUEUE_WAIT_MAX)
-    if m == QUEUE_WAIT_DEFAULT:
-        save_config(remove=(QUEUE_SETTING,))    # the default: nothing to keep
-    else:
-        save_config(**{QUEUE_SETTING: m})
+    save_config(**{QUEUE_SETTING: m})
     apply_queue_wait()
     return queue_state()
 
@@ -484,6 +549,87 @@ POOL_KEYS = _pool_keys_service()
 POOL_CRYPT = _pool_crypt_service()
 
 
+# ---- the Velocity crypt failover (velocityfail-165): GarlicSaves primary -> Velocity -> Save Garage pool/backup ------
+# Velocity (engine/velocity.py, api.vty.dev) is the DEFAULT failover behind GarlicSaves: no SAVEGARAGE_CRYPT env and no
+# consent toggle (unlike the pool's opt-in crypt consent, which stays off by default). It is one Member of the crypt
+# chain, slotted in by _crypt_fallback after the user's own console and before the pool / maintainer backup, so the
+# effective order is GarlicSaves (the FailoverGarlic primary) -> Velocity -> pool -> backup. Two safety rules:
+#   * OFF SWITCH: SAVEGARAGE_VELOCITY=off (velocity.failover_on) drops the member entirely, so the chain is exactly
+#     today's; nothing else turns Velocity on or off.
+#   * PRIORITY GUARD: a Garlic Priority account is never failed over to Velocity (it stays on GarlicSaves). The member
+#     gate velocity_allowed() says yes for a known non-Priority account (account_priority() is False) AND for an unknown
+#     state (None: the account check never answered); only a confirmed Priority account (True), or a gate error
+#     (Member.ok() treats an exception as no), keeps the account off Velocity. 1.67.0 (queueclosed-167): this was
+#     widened from "known non-Priority only". The old conservative reading (None also blocked) stranded free users whose
+#     Priority GarlicSaves had not confirmed, which is most likely exactly when the free queue is closed under load, so
+#     they never moved onto the failover. A Priority account does not wait in the free queue anyway, so it rarely
+#     reaches this fallback; letting an unknown account reach Velocity when GarlicSaves is busy gets the save done.
+def velocity_failover_on():
+    """Whether the Velocity crypt failover member is on (default on; SAVEGARAGE_VELOCITY=off turns it off)."""
+    return velocity.failover_on()
+
+
+class _VelocityChainMember:
+    """Adapts a VelocityCrypt for a poolrouting.CryptChain. A Velocity failure (unreachable, rate limited, a worker that
+    failed or stalled, a bad reply) means the save never left Velocity, so it is raised as garlic.Unavailable, which the
+    chain's PASS_ON catches to try the next member (the Save Garage pool, then the maintainer backup) instead of letting
+    the whole chain fail. This mirrors how the pool and backup members (engine/relayworker.py) raise garlic.Unavailable
+    on failure so the chain hands on. Every other attribute (SERVICE, STOPPABLE, BUSY_TRIES, available, status) is
+    delegated to the wrapped VelocityCrypt so the chain treats it exactly as before, only its errors now pass on."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _call(self, op, args, kw):
+        try:
+            return getattr(self._inner, op)(*args, **kw)
+        except velocity.VelocityError as e:
+            raise garlic.Unavailable(503) from e
+
+    def decrypt(self, *a, **k):
+        return self._call('decrypt', a, k)
+
+    def encrypt(self, *a, **k):
+        return self._call('encrypt', a, k)
+
+    def resign(self, *a, **k):
+        return self._call('resign', a, k)
+
+
+def _velocity_crypt():
+    """The VelocityCrypt that stands behind GarlicSaves as the default crypt failover, or None when it is switched off
+    (SAVEGARAGE_VELOCITY=off) or cannot be built. No account, no token: a self-contained client of api.vty.dev. Wrapped
+    so a Velocity failure passes on to the pool/backup instead of failing the chain (see _VelocityChainMember)."""
+    if not velocity_failover_on():
+        return None
+    try:
+        return _VelocityChainMember(velocity.from_env(version=VERSION))
+    except Exception:
+        return None
+
+
+def velocity_allowed():
+    """The Velocity member gate: ON BY DEFAULT, blocked only for an account KNOWN to have Garlic Priority. Yes for a
+    known non-Priority account (account_priority() is False) AND for an unknown state (None), so the common case where
+    GarlicSaves has not confirmed Priority (its account check went unanswered, most likely exactly when its free queue
+    is closed under load) still fails over to Velocity instead of being stranded in a closed queue. Only a confirmed
+    Priority account (True) is kept off Velocity, and a Priority account does not wait in the free queue anyway, so it
+    rarely reaches this fallback; if GarlicSaves is truly down, letting it reach Velocity still gets the save done. A
+    gate error is treated as no. There is no consent toggle: unlike the pool, consent is not required for this
+    maintainer-run failover. 1.67.0 (queueclosed-167): widened from "known non-Priority only" to "not known Priority"
+    because free users whose Priority was unknown were not moving onto the failover when the free queue was closed."""
+    try:
+        return account_priority() is not True
+    except Exception:
+        return False
+
+
+VELOCITY_CRYPT = _velocity_crypt()
+
+
 def crypto_failover(op, phase, error):
     """FailoverGarlic's notify: a line in the job log each time the fallback steps in for GarlicSaves, and, when it is
     Save Garage's backup service, the step marked in state.job.backup so the page can say so (state.job.worker when it
@@ -511,12 +657,16 @@ def crypto_failover(op, phase, error):
             "only that one" % (op, error, service))
     elif phase == 'start':
         log("GarlicSaves couldn't %s this save (%s), so %s is doing it" % (op, garlic_why(error), service))
-    elif phase in ('wait', 'again', 'park'):    # 1.59.4: a free wait starts; GarlicSaves asked again, or not for now
+    elif phase in ('wait', 'again', 'park', 'unreachable'):    # 1.59.4: a free wait starts; GarlicSaves asked again, or
+        # not for now; 1.61.0: the backup's web server answered with its own error, tried again after a growing gap
         log('%s (%s)' % (str(error)[:1].upper() + str(error)[1:], op))
     elif phase == 'held':                       # 1.59.4: GarlicSaves' try in a free wait ended without the job
         log("GarlicSaves couldn't take this %s yet (%s), so Save Garage keeps waiting" % (op, garlic_why(error)))
     elif phase == 'busy':                       # 1.59.4: the backup busy again in a free wait
-        log('%s is busy too (%s), trying it again in %d s' % (service, str(error)[:120], garlic.FailoverGarlic.BACKUP_EVERY))
+        # 1.62.0: the gap grows while it stays busy (garlic.FailoverGarlic.BACKUP_CAP); the race notes it on the error
+        again = getattr(error, 'again_in', None)
+        log('%s is busy too (%s), trying it again in %d s' % (service, str(error)[:120], again if isinstance(again, int)
+                                                                and again > 0 else garlic.FailoverGarlic.BACKUP_EVERY))
     elif phase == 'waitover':
         log('Stopped waiting: %s (%s)' % (error, op))
     elif phase == 'done':
@@ -558,6 +708,8 @@ def garlic_why(error):
                                                    and not isinstance(error, garlic.Challenged) and G.limited()):
         left = G.limit_left()
         why = 'it is limiting requests' + (', for about %d s more' % left if left else '')
+    elif isinstance(error, garlic.KeyDisabled):     # keydis-161: the backup steps in for a refused key too
+        why = 'it turned the request down for this sign-in (HTTP %s)' % error.status
     elif isinstance(error, garlic.Unavailable):
         why = 'it is down or overloaded (HTTP %s)' % error.status
     else:
@@ -581,14 +733,34 @@ def relayworker_pool_service():
         return 'a community console in the Save Garage pool'
 
 
-# An off-device service is one that is not the player's own hardware: the maintainer's backup service, or a volunteer
-# console in the pool. The page names such a step as the backup (state.job.backup/backupBy); the user's own worker is
-# not. Checked by the service's own SERVICE string, so a new own-worker name is never mistaken for off-device.
-OFFDEVICE_SERVICES = ("Save Garage's backup service", relayworker_pool_service())
+# An off-device service is one that is not the player's own hardware: the maintainer's backup service, a volunteer
+# console in the pool, or the Velocity API (api.vty.dev). The page names such a step as the backup
+# (state.job.backup/backupBy); the user's own worker is not. Checked by the service's own SERVICE string, so a new
+# own-worker name is never mistaken for off-device.
+OFFDEVICE_SERVICES = ("Save Garage's backup service", relayworker_pool_service(), velocity.VelocityCrypt.SERVICE)
 
 
 def offdevice_service(name):
     return bool(name) and name in OFFDEVICE_SERVICES
+
+
+def crypt_service_key(service, by):
+    """The crypt service handling the save now, as a stable key for the page (state.job.crypto[key].at). The pipeline
+    rail maps it to a label and animates the hand-off when it changes: 'garlic' GarlicSaves, 'velocity' the Velocity
+    failover, 'pool' a community console in the Save Garage pool, 'backup' Save Garage's own backup service, 'worker'
+    the user's own PS5. For a hedge race ('both'/'bothWorker', GarlicSaves still trying too) it is the fallback that
+    stepped in, which is the hand-off the rail shows; the line beside the rail says GarlicSaves is still trying. The
+    key is derived from the same service/by the job log and state.job.crypto already carry (crypto_kw), so this adds no
+    new routing and makes no new decision."""
+    if service in ('worker', 'bothWorker'):
+        return 'worker'
+    if service in ('backup', 'both'):
+        if by == velocity.VelocityCrypt.SERVICE:
+            return 'velocity'
+        if by and 'pool' in by:
+            return 'pool'
+        return 'backup'
+    return 'garlic'
 
 
 def own_did(what):
@@ -665,17 +837,24 @@ def _key_fallback(local):
 
 def _crypt_fallback(fallback, backup):
     """GarlicSaves' save-crypto fallback (FailoverGarlic.fallback): `fallback` (the user's own console when it is the
-    fallback and not asked first, else the maintainer backup, exactly as #200 built it) with the pool folded in
-    (poolrouting.CryptChain) when a pool crypt service exists. Own console always allowed; the maintainer backup keeps
-    its backup-switch gate; the pool keeps its separate crypt consent. With no pool service this is `fallback`
+    fallback and not asked first, else the maintainer backup, exactly as #200 built it) with Velocity (the default
+    failover, velocityfail-165) and the pool folded in (poolrouting.CryptChain). Order: the user's own console (most
+    private), then Velocity (default on, off only by env, and never for a Priority account), then the pool (its
+    separate crypt consent), then the maintainer backup (the backup switch). So the effective order behind GarlicSaves
+    is own console -> Velocity -> pool -> backup, which is GarlicSaves -> Velocity -> pool/backup in the common case
+    (no own-console fallback). With Velocity off (SAVEGARAGE_VELOCITY=off) and no pool service this is `fallback`
     itself, byte-for-byte #200."""
-    if POOL_CRYPT is None:
+    velo = VELOCITY_CRYPT
+    if POOL_CRYPT is None and velo is None:
         return fallback                                 # byte-for-byte #200: the single bare crypt fallback (or None)
     own_fb = fallback if (fallback is not None and fallback is not backup) else None
     ms = []
     if own_fb is not None:
         ms.append(poolrouting.Member(own_fb))           # the user's own console: always allowed
-    ms.append(poolrouting.Member(POOL_CRYPT, pool_crypt_allowed))   # the pool: the separate crypt consent
+    if velo is not None:
+        ms.append(poolrouting.Member(velo, velocity_allowed))   # Velocity: default on, blocked for a Priority account
+    if POOL_CRYPT is not None:
+        ms.append(poolrouting.Member(POOL_CRYPT, pool_crypt_allowed))   # the pool: the separate crypt consent
     if backup is not None:
         ms.append(poolrouting.Member(backup, backup_on))  # the maintainer backup: the backup switch
     return poolrouting.CryptChain(ms, default_service=ms[0].service.SERVICE)
@@ -850,7 +1029,8 @@ def set_aside_config(path, why):
 
 def config_write_cause(e, path=None):
     """Why config.json couldn't be read or written (an OSError), for the sign-in card and Show details: {'cause':
-    'disk_full' | 'read_only' | 'not_owner' | 'folder_not_writable' | 'file_not_writable' | 'denied' | 'other',
+    'disk_full' | 'read_only' | 'path_not_found' | 'not_owner' | 'folder_not_writable' | 'file_not_writable' | 'denied'
+    | 'other',
     'line': the Show details line}. Names the errno, never a path (the user name is in it): "the Save Garage data
     folder". not_owner: the folder or the file belongs to another user (POSIX st_uid, made with sudo)."""
     path = Path(path or DATA / 'config.json')
@@ -862,6 +1042,9 @@ def config_write_cause(e, path=None):
         cause, why = 'disk_full', 'the drive that holds the Save Garage data folder is full'
     elif e.errno == errno.EROFS:
         cause, why = 'read_only', 'the drive that holds the Save Garage data folder is read-only'
+    elif e.errno in (errno.ENOENT, errno.ENOTDIR):
+        cause, why = 'path_not_found', ('the Save Garage data folder could not be found (it may have been moved or '
+                                        'deleted, or Save Garage is running from inside a zip)')
     elif e.errno in DENIED_ERRNO or isinstance(e, PermissionError):
         cause, why = 'denied', 'the system refused it (an antivirus or a privacy setting can do that)'
         for p, what in ((folder, 'the Save Garage data folder'), (path, 'its settings file (config.json)')):
@@ -910,9 +1093,38 @@ def save_config(remove=(), **changes):
             cur.pop(k, None)
         DATA.mkdir(parents=True, exist_ok=True)
         write_private(path, json.dumps(cur, indent=2))
+        give_back_data([DATA, path], recurse=False)     # started with sudo: the file stays the user's (#374)
         CFG.update(changes)
         for k in remove:
             CFG.pop(k, None)
+
+
+def give_back_data(paths=None, recurse=True):
+    """oldmacports-161 (GitHub #374): Save Garage started with sudo on macOS or Linux (as root, SUDO_UID set): what it
+    made in the data folder (config.json, downloads, backups, pairings, logs) is given back to the user who started it,
+    so a normal start later can read and write it all again (privports.give_back: only inside the data folder, only what
+    root owns, never through a symbolic link). Nothing happens on a normal start. Called at start-up (which also repairs
+    an earlier run with sudo), after config.json is written, when each job ends, every GIVE_BACK_EVERY seconds and on
+    the way out."""
+    try:
+        n = privports.give_back(DATA, paths=paths, recurse=recurse)
+    except Exception:
+        return 0
+    if n and paths is None:
+        say_log('Started with administrator rights (sudo): %d file%s in the data folder given back to the user who '
+                'started Save Garage.' % (n, '' if n == 1 else 's'))
+    return n
+
+
+GIVE_BACK_EVERY = 60
+
+
+def give_back_watch():
+    """While Save Garage runs with sudo: give the data folder's new files back every GIVE_BACK_EVERY seconds, so a run
+    that ends without its exit handlers (a closed Terminal window, a crash) leaves at most a minute's files to root."""
+    while True:
+        time.sleep(GIVE_BACK_EVERY)
+        give_back_data()
 
 
 def private_data_folder(folder=None):
@@ -966,7 +1178,7 @@ SRV = {'s': None}
 
 STATE = {'console': None, 'paired': False, 'pairingStatus': 'unpaired', 'session': None, 'user': None, 'entryId': None, 'title': None, 'fileCount': 0,
          'slots': [], 'skipped': [], 'users': [], 'readyToUpload': False, 'network': None, 'reuseSummary': None,
-         'platform': None, 'encrypted': None, 'titleCopy': None, 'removedSaves': []}
+         'platform': None, 'encrypted': None, 'titleCopy': None, 'removedSaves': [], 'localFrom': None}
 JOB = {'id': 0, 'kind': None, 'status': 'idle', 'stage': None, 'needPower': False, 'progress': None, 'error': None, 'hint': None, 'accounts': None,
        'wait': None, 'log': [], 'backup': [], 'crypto': {}}
 CHOICE = {'event': threading.Event(), 'owner': None, 'title': None}   # the PS5 account and GTA VI copy picked on the download page
@@ -974,6 +1186,10 @@ CANCEL = threading.Event()                                  # set by /api/cancel
 G.stop = CANCEL                                             # ... and one waiting for a GarlicSaves save job (garlic.Cancelled)
 PROC = {'p': None}
 RELAY = {'r': None}
+# 1.65.0 (kerosene-165): "Add a character (Kerosene)" (charlooksadd.py): the character looks a player pasted,
+# {'folder': the data folder they were read from, 'items': {'who:id': preset}}. 1.69.0: kept in the data folder
+# (charlooksadd.Kept), so they are there after a restart and an update; never written to the generated catalogue.
+CHARLOOKS_CUSTOM = {'folder': None, 'items': {}}
 
 # ---------------- the Save Garage line (engine/saveline.py; dev_scratch/research/queue/01-design.md) ----------------
 # Save Garage's own waiting line for GarlicSaves at savegarage.dev/queue/v1, apart from the community pool. OFF by
@@ -1147,12 +1363,13 @@ def line_turn_end():
 
 
 HOME = os.path.expanduser('~')
-CONSOLE_DIR_RE = re.compile(r'(consoles[\\/])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])')
+CONSOLE_DIR_RE = re.compile(r'(consoles[\\/]+)[0-9A-Fa-f]{12}(?![0-9A-Fa-f])')
 
 
 def scrub(msg):
     """Text for the details, which people paste into bug reports: the data folder becomes <data>, the home folder (it
-    holds the computer's user name) ~, and a PS5's ID in a consoles/ path <console>."""
+    holds the computer's user name) ~, and a PS5's ID in a consoles/ path <console> (GitHub #678: also where a repr()
+    doubled the backslashes)."""
     s = str(msg)
     for path, short in ((str(DATA), '<data>'), (HOME, '~')):
         if len(path) > 3:
@@ -1188,6 +1405,20 @@ def log(msg):
         JOB['activeMono'] = time.monotonic()    # the stale-job check (reap_stale_job): the job last did something
 
 
+def log_lines(msg, limit=300):
+    """(1.62.0, lucianpc) A message longer than one log line (log() keeps 300 characters) as several, split after a
+    sentence or a comma, so none of it is cut off: a look written without its drawing data says why ("because ...") and
+    a long look name ("Shopkeeper Convenience Store Franchise (F) look (Lucia)") took the end of that line."""
+    msg = msg.strip()
+    while len(msg) > limit:
+        cut = max(msg.rfind('. ', 0, limit), msg.rfind(', ', 0, limit))
+        cut = cut + 1 if cut > 0 else limit
+        log(msg[:cut].strip())
+        msg = msg[cut:].strip()
+    if msg:
+        log(msg)
+
+
 def key_line(msg):
     """The transfer-key relay's line for the job log. A key that came too late or not at all during a send-back also
     marks the job (keyBusy), for the Send back step's note (issue #48): the PS5 gives up after about 30 seconds and can
@@ -1196,7 +1427,8 @@ def key_line(msg):
     if msg.startswith('Key service: your PS5 answered'):       # the user's own worker gave the keys (1.56.0)
         own_did('keys')
         return
-    if msg.startswith('Key service:') and not msg.startswith('Key service: answered in'):
+    late = re.match(r'Key service: answered in ([0-9.]+) s', msg)        # latekeys: an answer after the PS5's ~30 s is late too
+    if msg.startswith('Key service:') and (not late or float(late.group(1)) > KEY_WAIT):
         with LOCK:
             if JOB.get('kind') == 'upload' and JOB.get('status') == 'running':
                 JOB['keyBusy'] = True
@@ -1496,6 +1728,18 @@ def cleanup_session_pairings():
 
 atexit.register(cleanup_session_pairings)
 
+# awake-161 (GitHub #380, Discord): while a job runs (a save job waiting in GarlicSaves' queue or for the backup service,
+# a send-back) or saves are being decrypted in the background, the computer is kept from sleeping (engine/keepawake.py:
+# system sleep only, the display may sleep), and let sleep again once the last of them ends, fails or is cancelled, and
+# when Save Garage exits (awake_off). state.awake says so to the page. A failing OS call is said once in the job log.
+AWAKE = keepawake.KeepAwake(log=lambda m: log(m), enabled=False)     # main() enables it: never in tests
+atexit.register(AWAKE.shutdown)
+
+
+def awake_off():
+    """Let the computer sleep again before Save Garage exits or restarts (the os._exit paths skip atexit). Never raises."""
+    AWAKE.shutdown()
+
 
 def _valid_prefix(path):
     try:
@@ -1580,6 +1824,28 @@ def account_prefix(account_id):
     if not re.fullmatch(r'[0-9]{1,20}', v) or int(v) >= 1 << 64:
         return None
     return hashlib.sha256(int(v).to_bytes(8, 'big')).digest()
+
+
+def transfer_account(lib):
+    """stopwhy-169 (CE-120064-3): the PS5 user Data Transfer runs as during a send-back. Its power request names that
+    user's account (account_prefix), which the transfer tool has just written to prefix_path(); lib's metadata.db has the
+    accounts of the PS5's users. Returns (user, accounts): user is {'id', 'name'}, or {} for an account this download
+    doesn't know; accounts is the set of user IDs whose account is known. None when it can't be read."""
+    try:
+        prefix = prefix_path().read_bytes()
+        db = sqlite3.connect((Path(lib) / 'Transfer-Metadata' / 'metadata.db').as_uri() + '?mode=ro', uri=True)
+        try:
+            rows = db.execute('SELECT user_id, account_id FROM user_info_tbl').fetchall()
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return None
+    if not isinstance(prefix, bytes) or len(prefix) != 32:
+        return None
+    accounts = {'%08x' % u: account_prefix(a & 0xffffffffffffffff) for u, a in rows
+                if isinstance(u, int) and isinstance(a, int) and a}
+    user = next((u for u in ps5_users(lib) if accounts.get(u['id']) == prefix), {})
+    return user, set(accounts)
 
 
 # Experimental, for a host that can't take the PS5's pairing connection (Save Garage for Android, where the PS5 may not
@@ -1699,7 +1965,8 @@ def os_error_kind(e):
         if isinstance(e, OSError):
             if e.errno in DISK_FULL_ERRNO or getattr(e, 'winerror', None) in DISK_FULL_WINERROR:
                 return 'disk_full'
-            if e.errno in DENIED_ERRNO and (_in_data(e.filename) or _in_data(getattr(e, 'filename2', None))):
+            # EEXIST from mkdir(exist_ok=True): something that can't be used as a folder has the name (GitHub #678)
+            if e.errno in DENIED_ERRNO | {errno.EEXIST} and (_in_data(e.filename) or _in_data(getattr(e, 'filename2', None))):
                 return 'data_folder_denied'
         e = e.__cause__ or e.__context__
     return None
@@ -1739,7 +2006,7 @@ def os_fail(e):
 # before ended as garlic_unreachable.
 PATH_ERRNO = {errno.ENOENT, errno.ENAMETOOLONG}
 PATH_WINERROR = {3, 206}                        # ERROR_PATH_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE
-PATH_JOBS = ('download', 'enc-open')
+PATH_JOBS = ('download', 'enc-open', 'redecrypt')
 
 
 def path_error(e, broad=True):
@@ -2254,7 +2521,7 @@ GARLIC_REFUSED = {'rate_limited': 'garlic_rate_limited', 'key_disabled': 'garlic
 JOB_FAILED_CODES = (('populated CoW image', 'enc_cow_failed'),)
 # 1.59.1: the endings after which GarlicSaves may still have the job (garlic.Garlic.kept_job): the error says so (kept),
 # and the next try of the same save checks that job first instead of sending a new one.
-KEPT_CODES = ('garlic_result_pending', 'garlic_queue_cap', 'garlic_unavailable', 'garlic_unreachable')
+KEPT_CODES = ('garlic_result_pending', 'garlic_queue_cap', 'garlic_unavailable', 'garlic_unreachable', 'backup_unreachable')
 
 
 def kept_info(e):
@@ -2281,22 +2548,23 @@ def job_failed_code(error):
 # clock_first): a Cancel, and the player's own steps or the save, which no service caused.
 CLOCK_KEEPS = ('cancelled', 'backup_clock', 'busy', 'not_signed_in', 'not_paired', 'no_console', 'no_session', 'no_change',
                'nothing_to_upload', 'no_gta_save', 'no_story_slot', 'no_pending_download', 'disk_full', 'data_folder_denied',
-               'data_path_missing', 'send_permission')
+               'data_path_missing', 'send_permission', 'console_settings_ticked')
 
 
-def start_job(kind, fn, slots=None):
+def start_job(kind, fn, slots=None, target=None):
     """slots: the save files a Save edits or an undo job is for (state.job.slotFiles), so the page says its progress, its
     outcome and its error for those saves only, and never for another save opened since (1.57.0, pendslot-157: a manual
     save's bar said the Autosave's "Edits saved and ready to send" while the manual save's edits weren't saved yet).
-    None for every other job."""
+    None for every other job. target (retrydec-161): what a redecrypt job decrypts (state.job.target, {'backup': the
+    download's "<console>/<date>", 'save': the story save asked for or None}), so the page shows it by that download."""
     with LOCK:
         if JOB['status'] == 'running' or RESTART.is_set():      # nothing new starts while Save Garage restarts
             raise Fail('busy')
         JOB.update(id=JOB['id'] + 1, kind=kind, status='running', stage='starting', needPower=False, progress=None, error=None, hint=None, accounts=None,
-                   wait=None, log=[], accountSaid=False, slotFile=None, slotFiles=list(slots) if slots else None, slotIndex=None, slotCount=None, keyBusy=False, backup=[], crypto={},
+                   wait=None, log=[], accountSaid=False, slotFile=None, slotFiles=list(slots) if slots else None, target=target, slotIndex=None, slotCount=None, keyBusy=False, backup=[], crypto={},
                    skipped=None, saved=None,
                    started=time.time(), stageSince=time.time(), timings=[], startedMono=time.monotonic(), queueWait=None,
-                   ps5=None, ps5Answer=None, activeMono=time.monotonic())
+                   ps5=None, ps5Answer=None, stopWhy=None, activeMono=time.monotonic())
         JOB.pop('worker', None)                 # what the user's own PS5 did, only once it did something (own_did)
         JOB.pop('keyNote', None)                # a send-back that skipped the line for the other key sources
         CANCEL.clear()
@@ -2336,6 +2604,9 @@ def start_job(kind, fn, slots=None):
                 error['ownTool'] = {'pid': info['ownTool']['pid']}
         if code == 'send_permission' and info and isinstance(info.get('refused'), dict):   # what the send tool was refused (#333)
             error['refused'] = {k: v for k, v in info['refused'].items() if k in ('kind', 'op', 'port', 'proto', 'role', 'path', 'errno', 'winerror')}
+        if code == 'console_settings_ticked' and info:  # consettings-161: whether save files went across before
+            error['afterFiles'] = bool(info.get('afterFiles'))
+            error.update({k: info[k] for k in ('files', 'total') if isinstance(info.get(k), int)})
         if slot:                                # the save the refusal is about (Fail.slot)
             error['slot'] = str(slot)[:80]
         if info and info.get('kept'):           # 1.59.1: GarlicSaves still has the job; Try again checks it first
@@ -2366,9 +2637,12 @@ def start_job(kind, fn, slots=None):
 
     def run():
         try:
-            run_job()
+            with AWAKE.keep():                  # awake-161: the computer doesn't sleep while the job runs
+                run_job()
         finally:
+            scans_changed()                     # statespeed-161: a download, a send-back or saved edits: read again
             line_turn_end()                     # the Save Garage line hears how a transfer turn went
+            give_back_data()                    # started with sudo: the job's downloads and backups stay the user's
 
     def run_job():
         try:
@@ -2389,6 +2663,8 @@ def start_job(kind, fn, slots=None):
             failed(GARLIC_REFUSED.get(e.reason, 'internal'), e)
         except garlic.ResultPending as e:       # 1.59.1: GarlicSaves finished; its result didn't come through (kept)
             failed('garlic_result_pending', e, info=kept_info(e))
+        except garlic.FrontDown as e:           # 1.61.0: the backup service's web server kept answering with its own error
+            failed('backup_unreachable', e, info=kept_info(e))
         except garlic.QueueWaitOver as e:      # GitHub #253: waited in GarlicSaves' queue as long as the setting allows
             failed('garlic_queue_cap', e, info=kept_info(e))
         except (garlic.Unavailable, garlic.JobTimedOut) as e:
@@ -2767,6 +3043,8 @@ def sign_out():
 # earlier check's answer, the sign-in's) and is asked again ACCOUNT_RETRY later, as before; 'ok' is True after an answer
 # that said whether it has Priority. 'check' is the last check's line for Show details (garlic.account_report), also
 # put in the job log when it comes, and again when a save job goes to the backup service or back to GarlicSaves.
+# 1.69.0 (GitHub #764, Priority bought while a save waited, seen only after a restart): an account that had no Priority
+# is asked about every ACCOUNT_RETRY while a task or a decrypt needs the sign-in, not every ACCOUNT_EVERY.
 ACCOUNT_INFO = {'run': 0, 'info': None, 'at': None, 'busy': False, 'live': False, 'ok': False, 'check': None}
 ACCOUNT_EVERY, ACCOUNT_RETRY = 6 * 3600, 15 * 60
 ACCOUNT_SAYS = {True: 'Priority found', False: 'no Priority', None: 'Priority not known'}
@@ -2844,15 +3122,17 @@ def account_line():
     return 'GarlicSaves account: %s for this sign-in (%s)' % (said, check or 'no account check yet')
 
 
-def account_check(force=True):
+def account_check(force=True, waiting=False):
     """Ask GarlicSaves about the signed-in account in the background, unless a check runs, there is no stored sign-in
-    (or a development key stands in), or (force False) the last one is recent."""
+    (or a development key stands in), or (force False) the last one is recent. waiting: a save job is under way, so
+    Priority bought meanwhile matters now."""
     with LOCK:
         a = ACCOUNT['signin']
         if ACCOUNT_INFO['busy'] or not a or DEV_KEY or not G.key:
             return
         at = ACCOUNT_INFO['at']
-        if not force and at is not None and time.monotonic() - at < (ACCOUNT_EVERY if ACCOUNT_INFO['ok'] else ACCOUNT_RETRY):
+        soon = not ACCOUNT_INFO['ok'] or waiting and (ACCOUNT_INFO['info'] or {}).get('priority') is False
+        if not force and at is not None and time.monotonic() - at < (ACCOUNT_RETRY if soon else ACCOUNT_EVERY):
             return
         ACCOUNT_INFO.update(busy=True, at=time.monotonic())
         run, key = ACCOUNT_INFO['run'], G.key
@@ -2900,7 +3180,7 @@ def garlic_state():
         a, s, info = ACCOUNT['signin'], dict(SIGNIN), ACCOUNT_INFO['info']
         in_use = key_in_use()
     if ACCOUNT_INFO['live'] and a:
-        account_check(force=False)              # at most every ACCOUNT_EVERY (ACCOUNT_RETRY after a miss), in the background
+        account_check(force=False, waiting=in_use)   # at most every ACCOUNT_EVERY (ACCOUNT_RETRY after a miss, or while a job waits without Priority), in the background
     waiting, cooling, now = s['status'] == 'waiting', s['status'] == 'cooling', time.monotonic()
     prio, source, prio_at = priority_status()
     return {'signedIn': bool(G.key), 'username': (a['username'] or (info or {}).get('username') or None) if a and not DEV_KEY else None,
@@ -3566,7 +3846,7 @@ def copy_to_user(sess, lib, entry_id, target):
         dest = work / src.name
         cached = account_cache / digests[i] / src.name
         try:
-            if cached.is_file() and slotreuse.digest(cached) == cached.with_suffix('.sha256').read_text('ascii'):
+            if cached.is_file() and slotreuse.digest(cached) == cached.with_suffix('.sha256').read_text('utf-8'):
                 shutil.copyfile(cached, dest)
                 out.append(dest)
                 continue
@@ -3632,7 +3912,7 @@ def copy_to_user(sess, lib, entry_id, target):
                 staged = Path(tmp) / 'image'
                 shutil.copyfile(src, staged)
                 checksum = Path(tmp) / 'hash'
-                checksum.write_text(slotreuse.digest(staged), 'ascii')
+                checksum.write_text(slotreuse.digest(staged), 'utf-8')
                 os.replace(staged, cachefile)
                 os.replace(checksum, cachefile.with_suffix('.sha256'))
             slotreuse.prune_cache(console_dir() / 'resigned-cache' / 'v2')
@@ -3732,12 +4012,36 @@ def read_slot(name, top, standalone=False):
             'dir': str(top), 'account': sfo['_account'], 'items': info['items'], 'ledger': info['ledger'], 'ammo': ammo,
             'size': len(data), 'sizeLimit': savedit.AUTOSAVE_MAX if name == savedit.AUTOSAVE_FILE else None,
             'savedAt': savetimes.from_params(sfo.get('PARAMS')), 'modified': False, 'changes': [], 'applied': None,
-            'draftKey': drafts.key_for(name, data)}     # which save the page's unsaved edits belong to (drafts.py)
+            'draftBase': drafts.base_key(name, data)}   # the save's bytes the page's unsaved edits are against; the
+                                                        # draftKey folds in the download/file scope (scoped_draft_key)
 
 
 def draft_store():
     """The unsaved edits the page keeps here across a restart (drafts.py), in the data folder."""
     return drafts.Store(DATA / 'drafts')
+
+
+def draft_scope():
+    """What a PS5 download's draft belongs to besides its bytes (GitHub #517): the very download it is being edited in,
+    and the console and user on a shared computer. The very download, not just its account, so a fresh download of the
+    same save starts clean and a stale draft does not come back; another user or console is another scope, so one PS5
+    user's unsaved draft never surfaces in another's on the same computer. None for a file opened on its own (localEdit:
+    a decrypted file, an Xbox save, a save edited here), which keeps the content key alone, so the player's own unsaved
+    edits on the file they are editing still come back (the 1.53.0 resume). None when no save is open. Called with LOCK
+    held."""
+    sess = STATE.get('session')
+    if not sess or STATE.get('localEdit'):
+        return None
+    host = (STATE.get('console') or {}).get('hostId') or ''
+    owner = (STATE.get('user') or {}).get('id') or ''
+    return 'ps5|%s|%s|%s' % (host, owner, source_snapshot(Path(sess)).name)
+
+
+def scoped_draft_key(slot):
+    """A save's draftKey from its content key (slot['draftBase'], read_slot) under the current download or opened file
+    (draft_scope), or None when the save has no bytes read yet or no save is open. Called with LOCK held."""
+    base = slot.get('draftBase')
+    return drafts.key_for(draft_scope(), base) if base else None
 
 
 def build_preset_store():
@@ -3898,9 +4202,10 @@ def set_slot_note(body):
 
 
 def draft_keys():
-    """The draftKeys of the saves open now: the only drafts the page may read or write."""
+    """The draftKeys of the saves open now (scoped to this very download or opened file, GitHub #517): the only drafts
+    the page may read or write."""
     with LOCK:
-        return {s.get('draftKey') for s in STATE.get('slots') or [] if s.get('draftKey')}
+        return {k for k in (scoped_draft_key(s) for s in STATE.get('slots') or []) if k}
 
 
 # ---------------- detail data for the editor ----------------
@@ -4085,7 +4390,10 @@ def completion_preview(slot, body):
             except Exception:
                 failed.append('stats')
         # its repr, then its detail when it has one (item_limit's says who has how many: money.item_detail)
-        return {'ok': False, 'failed': failed, 'detail': (repr(e)[:200] + (' %s' % e.detail if getattr(e, 'detail', None) else ''))[:300]}
+        more = getattr(e, 'detail', None)
+        if more and str(e) == 'item_limit':
+            more = item_limit_groups(b, more)          # 1.61.0: with what takes the slots (clothing, guns)
+        return {'ok': False, 'failed': failed, 'detail': (repr(e)[:200] + (' %s' % more if more else ''))[:300]}
     r = checklist.read(nb, items=False)
     return {'ok': True, 'overall': r['overall'],
             'lines': [{'key': l['key'], 'value': l.get('value'), 'of': l.get('of'), 'percent': l.get('percent'), 'done': l.get('done')} for l in r['lines']]}
@@ -4184,6 +4492,8 @@ def slot_items(slot):
             out['storyBlock'] = None
         import weaponunlocks
         out['variantStates'] = weaponunlocks.status(b)     # owned weapon variants the locker won't equip yet (fixVariants)
+        import givetools
+        out['giveTools'] = givetools.read(b)
         try:
             import outfits
             out['outfits'], out['errors'] = outfits.read(b), {}
@@ -4219,9 +4529,28 @@ def slot_items(slot):
         except Exception as e:                  # a save this can't read leaves the rest of the section working
             out['nails'] = None
             out['errors']['nails'] = repr(e)[:200]
+        try:                                    # Jason's fursuit: whether it can go on, and its colours now (fursuit.py)
+            import fursuit
+            out['fursuit'] = fursuit.read(b)
+        except Exception as e:                  # a save this can't read leaves the rest of the section working
+            out['fursuit'] = None
+            out['errors']['fursuit'] = repr(e)[:200]
+        try:                                    # 1.66.0 (eyecolour.py, experimental): each character's worn eye kit now and the colours on offer
+            import eyecolour
+            out['eyeColour'] = eyecolour.read(b)
+        except Exception as e:                  # a save this can't read leaves the rest of the section working
+            out['eyeColour'] = None
+            out['errors']['eyeColour'] = repr(e)[:200]
+        try:                                    # 1.66.0 (npcwear.py, experimental): the curated NPC garments (Chrome Hearts
+            import npcwear                       # pants, chains) that can be worn now WITH their render-cache entry, per character
+            out['npcWear'] = npcwear.read(b)
+        except Exception as e:                  # a save this can't read leaves the rest of the section working
+            out['npcWear'] = None
+            out['errors']['npcWear'] = repr(e)[:200]
         try:                                    # Character looks: the looks on offer and what each character's looks hold (charlooks.py)
             import charlooks
-            out['charLooks'] = charlooks.read(b, lazy=True)     # the generated looks: GET /api/charlooks/presets, once
+            with charlooks.session_scope(charlooks_customs()):  # 1.65.0: recognise a this-session custom look as 'now'
+                out['charLooks'] = charlooks.read(b, lazy=True)     # the generated looks: GET /api/charlooks/presets, once
         except Exception as e:                  # a save this can't read leaves the rest of the section working
             out['charLooks'] = None
             out['errors']['charLooks'] = repr(e)[:200]
@@ -4245,7 +4574,8 @@ def written_path(slot):
 def slot_looks_now(slot):
     """1.60.0 (npcnow, GitHub #337): the look each character has in the save as last written (written_path), for NPC
     swap's and Character looks' "Lucia now: ..." line and its warning: {'written': read from the edited copy,
-    'characters': {who: {'now', 'cacheMissing', 'problem'}}} (charlooks.read's fields). Until 1.60.0 the line read the
+    'characters': {who: {'now', 'cacheMissing', 'problem', 'shape', 'shapeAny'}}} (charlooks.read's fields;
+    'shape'/'shapeAny' added by shapesync-164 so the Body sliders panel reflects the save as last written). Until 1.60.0 the line read the
     save as downloaded, so after Save edits it still said "her own look" and players took the write as failed. Nothing
     is written. Cached per session, file, and the edited copy's size and time, so a new Save edits reads it again."""
     path, written = written_path(slot)
@@ -4253,9 +4583,14 @@ def slot_looks_now(slot):
 
     def build():
         import charlooks
-        r = charlooks.read(path.read_bytes(), lazy=True)
+        with charlooks.session_scope(charlooks_customs()):   # 1.65.0: a this-session custom look reads back as 'now'
+            r = charlooks.read(path.read_bytes(), lazy=True)
+        # shapesync-164 (GitHub #506): the body-slider kits the save holds as last written, so the Body sliders panel
+        # and its Copy code / per-row remove / clear-all / apply act on the effective shape (after a saved body/look
+        # swap), not the download's. 'shape' is {layer: kit} shape_now names; 'shapeAny' is any slider-layer kit at all.
         return {'written': written, 'characters': {w: {'now': c.get('now'), 'cacheMissing': bool(c.get('cacheMissing')),
-                                                       'problem': c.get('problem')}
+                                                       'problem': c.get('problem'), 'shape': c.get('shape') or {},
+                                                       'shapeAny': bool(c.get('shapeAny'))}
                                                    for w, c in (r.get('characters') or {}).items()}}
     return cached(('looksnow', slot['file'], str(path), st.st_size, st.st_mtime_ns), build)
 
@@ -4265,7 +4600,9 @@ def slot_garage(slot):
     catalogue and the budgets, with the Autosave's size limit."""
     def build():
         import garage
+        import safehouse
         out = garage.read(slot_bytes(slot))
+        out['house'] = safehouse.read(slot_bytes(slot))     # Jason's Key Lento house: whether it can be brought back
         out['sizeLimit'] = slot.get('sizeLimit')
         return json.dumps(out, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return cached(('garage', slot['file']), build)
@@ -4503,7 +4840,11 @@ def summarize(plog):
                 out.append({'kind': 'stat', 'label': label, 'from': x.get('from', ''), 'to': to})
                 if w == 'charlooks':                   # the page's look lines and its warning (1.59.0, jasonlook)
                     out[-1].update({k: x[k] for k in ('feature', 'character', 'look', 'parts', 'tested', 'players',
-                                                      'cacheSkipped', 'styleRow') if x.get(k) is not None})
+                                                      'cacheSkipped', 'styleRow',
+                                                      # 1.69.0 (thegameburner): these were left out, so 17 sliders
+                                                      # showed as "0 body sliders" and a hash's warning never came
+                                                      'sliders', 'reset', 'custom', 'confirmed', 'noDrawing')
+                                    if x.get(k) is not None})
                 elif w == 'items' and x.get('step') == 'gun_full':   # what a full gun left out, for the Save edits
                     out[-1].update({k: x[k] for k in ('step', 'character', 'leftOut', 'kitsFull', 'partsLeft')   # card's
                                     if x.get(k) is not None})                                                    # warning (1.60.0, #364)
@@ -4570,26 +4911,29 @@ def edited_copy(path):
         return False
 
 
-KEPT_SEND = {'key': None, 'at': 0.0, 'value': None}
-
-
-def kept_send():
+def kept_send(wait=True):
     """1.60.0 (nostory-160): state.keptSend, for a player who deleted the GTA VI save on the PS5 and has nothing to send
     open (no download, one with no story save, or one with no edits saved): the download of this PS5 on this computer to
     send back instead. {'id': what POST /api/open-history and /api/local-open-folder take, 'date': the download's date,
     'edited': edits saved in it, 'sent': sent back before}, or None. The newest download (or its newest recovered copy)
     with edits saved and not sent back, when no later download was sent back; else the newest download with a story
     save, whose saves go back as they were downloaded. Never the download open now. Kept for a few seconds: the page
-    asks for the state every second or two."""
+    asks for the state every second or two. statespeed-161: read outside LOCK (never call it holding LOCK) and kept as
+    scan_cached keeps it; wait=False (a poll): what was found last while a thread looks again."""
     with LOCK:
         if not STATE.get('console') or STATE.get('localEdit'):
             return None
         active = STATE.get('session')
-        history = snapshot_history()
+        host = STATE['console'].get('hostId')
+        root = console_dir() / 'sessions'
+    history = snapshot_history(cached=True, wait=wait)
     open_snap = source_snapshot(Path(active)).name if active else None
-    key = (STATE['console'].get('hostId'), open_snap, tuple(sorted(history)))
-    if KEPT_SEND['key'] == key and time.monotonic() - KEPT_SEND['at'] < 5:
-        return KEPT_SEND['value']
+    value = scan_cached('keptSend', (host, str(root), open_snap), tuple(sorted(history)),
+                        lambda: _kept_send_of(history, open_snap), wait=wait)
+    return dict(value) if value else None
+
+
+def _kept_send_of(history, open_snap):
     edited = fallback = None
     for name, path in sorted(history.items(), reverse=True):
         if name == open_snap or not has_story_saves(path):
@@ -4606,9 +4950,7 @@ def kept_send():
         if edited_copy(path):
             edited = {'id': name, 'date': name, 'edited': True, 'sent': False}
             break
-    value = edited or fallback
-    KEPT_SEND.update(key=key, at=time.monotonic(), value=value)
-    return value
+    return edited or fallback
 
 
 # What a save's edits were and what they changed (its "changes", which the Send step lists) are kept next to it in the
@@ -4631,7 +4973,7 @@ def saved_edits(sess, name):
 def saved_edit_date(sess, name):
     """The timestamp of a successfully imported edit, independent of a later encryption attempt's workspace."""
     try:
-        return savetimes.checked((sess / 'mod' / (name + SAVED_EDIT_DATE)).read_text('ascii').strip())
+        return savetimes.checked((sess / 'mod' / (name + SAVED_EDIT_DATE)).read_text('utf-8').strip())
     except (OSError, UnicodeError):
         return None
 
@@ -4720,26 +5062,40 @@ def _pending_decrypt():
             return None                         # a newer download was already sent back or reused
         if active_snap and active_snap == sess:
             return None
-        found = _session_download_entry(sess)
-        if not found:
+        p = _decrypt_left(sess)
+        if p is None:
             continue
-        entry_id, owner, title, uname = found
-        save_dir = sess / 'lib' / 'Saves' / owner / title
-        imgs = transfer_files(save_dir) if save_dir.is_dir() else []
-        slot_imgs = [f for f in imgs if SLOT_RE.fullmatch(f.name)]
-        if not slot_imgs:
-            continue
-        def has_copy(f):                        # a good decrypted copy of this story save is already on disk (an empty
-            return (sess / 'dec' / f.name).is_dir() and not damaged(f.name, sess / 'dec' / f.name)   # slot's good copy counts)
-        already_ok = sum(1 for f in slot_imgs if has_copy(f))
-        if all(has_copy(f) for f in slot_imgs):
+        if not p['waiting']:
             return None                         # every expected story save has a decrypted copy: nothing left to decrypt
-        # A partial decrypt (GarlicSaves stopped part way through, GitHub #213): the download is still offered so the
-        # Decrypt action finishes the saves that are still encrypted, instead of the whole download counting as done
-        # once the first few decrypted. The decrypted copies are reused at no cost and the originals are never touched.
-        return {'session': sess, 'date': sess.name, 'entryId': entry_id, 'owner': owner, 'userName': uname,
-                'title': title, 'imgs': imgs, 'slotImgs': slot_imgs, 'decryptedCount': already_ok}
+        return p
     return None
+
+
+def _has_copy(sess, f):
+    """A good decrypted copy of the story save image f is on disk (an empty slot's good copy counts)."""
+    return (sess / 'dec' / f.name).is_dir() and not damaged(f.name, sess / 'dec' / f.name)
+
+
+def _decrypt_left(sess):
+    """What a kept download sess holds to decrypt: {'session', 'date', 'entryId', 'owner', 'userName', 'title', 'imgs',
+    'slotImgs', 'decryptedCount', 'waiting': the story save images with no good decrypted copy}, or None when its
+    account can't be told (_session_download_entry) or it has no story save. A partial decrypt (GarlicSaves stopped part
+    way through, GitHub #213) lists the saves still encrypted, so the Decrypt action finishes them instead of the whole
+    download counting as done once the first few decrypted. The decrypted copies are reused at no cost and the
+    originals are never touched."""
+    found = _session_download_entry(sess)
+    if not found:
+        return None
+    entry_id, owner, title, uname = found
+    save_dir = sess / 'lib' / 'Saves' / owner / title
+    imgs = transfer_files(save_dir) if save_dir.is_dir() else []
+    slot_imgs = [f for f in imgs if SLOT_RE.fullmatch(f.name)]
+    if not slot_imgs:
+        return None
+    waiting = [f for f in slot_imgs if not _has_copy(sess, f)]
+    return {'session': sess, 'date': sess.name, 'entryId': entry_id, 'owner': owner, 'userName': uname,
+            'title': title, 'imgs': imgs, 'slotImgs': slot_imgs, 'decryptedCount': len(slot_imgs) - len(waiting),
+            'waiting': waiting}
 
 
 def pending_decrypt_public():
@@ -4807,8 +5163,8 @@ def decrypt_now(sess, f, cache, progress=True, report=None):
     mark.unlink(missing_ok=True)
     try:
         slotreuse.remember_pair(cache, f, Path(slot['dir']), slot['account'])
-    except (OSError, ValueError):
-        log('Could not cache the decrypted slot.')
+    except Exception as exc:                    # 1.69.0 (GitHub #767): only a copy for next time: never the job's failure
+        log('Could not cache the decrypted slot: %r' % exc)
     return slot
 
 
@@ -4837,6 +5193,58 @@ def _left_out(f_name, u):
         log('%s: left out, it can\'t be read (%s)' % (f_name, u))
 
 
+def _decrypt_first(sess, imgs, owner, title, cdir, want=None):
+    """The decrypt of a download's story saves that _decrypt_download does (stage 'decrypting'): each save with a copy
+    decrypted before (this download's dec/, or the slot cache's under cdir, the PS5's folder) is read at no cost; when
+    none can be, the save the page opens first (page_order), else the next one that can be read, is decrypted now.
+    want (retrydec-161, a download decrypted from Open a save on this computer): that save is decrypted now when it
+    has no copy yet, whatever the others have. (order, ready: {name: slot}, skipped, reused). Fail when nothing could be
+    read (want: when that save couldn't), with the code a download ends with."""
+    reused = 0
+    stage('decrypting')
+    by_name = {f.name: f for f in imgs if SLOT_RE.fullmatch(f.name)}
+    order = page_order(by_name)
+    ready, skipped = {}, []
+    backup_bad = False                          # Save Garage's backup service sent back a damaged copy of one too
+    cache_of = {n: slotreuse.scope(cdir, owner, title, n) for n in order}
+    for n in order:                             # what can be read without a decrypt job
+        try:
+            got = reuse_slot(sess, by_name[n], cache_of[n])
+        except Unreadable as u:
+            _left_out(n, u)
+            skipped.append(skipped_slot(sess, n, u.why))
+            continue
+        if got is not None:
+            ready[n] = got
+            reused += 1
+    left_out = {x['file'] for x in skipped}
+    if want is not None and want not in ready and want not in left_out:
+        tries = [want]                          # the save asked for, and that one only
+    else:
+        tries = [] if ready or want is not None else order    # the save the page opens first, or the next that can be read
+    for n in tries:
+        if n in left_out:
+            continue
+        try:
+            ready[n] = decrypt_now(sess, by_name[n], cache_of[n])
+            break
+        except Unreadable as u:                 # left as it is: the PS5 gets its own copy back unchanged
+            _left_out(n, u)
+            skipped.append(skipped_slot(sess, n, u.why))
+            left_out.add(n)
+            backup_bad = backup_bad or u.backup
+    if not ready or (want is not None and want not in ready):
+        failed = [s for s in skipped if want is None or s['file'] == want]
+        if failed:
+            whys = {s['why'] for s in failed}
+            bad = 'decrypt_bad_backup' if backup_bad else 'decrypt_bad'     # the backup service sent a damaged copy too
+            raise Fail(bad if 'damaged' in whys else 'decrypt_failed' if 'decrypt' in whys
+                       else 'save_layout_changed' if 'layout' in whys else 'story_slots_empty',
+                       ', '.join(s['file'] for s in failed))
+        raise Fail('no_story_slot')
+    return order, ready, skipped, reused
+
+
 def _decrypt_download(sess, lib, entry_id, owner, uname, title, imgs, reuse_source=None, local_group=False):
     """Get a downloaded session ready to edit, publish it in STATE and end at stage 'ready'. 1.56.0: decrypt on demand.
     Before, every story slot was decrypted here, one GarlicSaves job each: up to 16 for a full set (15 manual saves and
@@ -4852,44 +5260,8 @@ def _decrypt_download(sess, lib, entry_id, owner, uname, title, imgs, reuse_sour
     that can't be read is left out (state.skipped) as before; the download fails only when no slot can be read.
     Refusals, a GarlicSaves that is down and no connection still end the job (they would fail every slot the same
     way), and the download can then be decrypted again without the PS5 (job_retry_decrypt)."""
-    reused = 0
-    stage('decrypting')
-    by_name = {f.name: f for f in imgs if SLOT_RE.fullmatch(f.name)}
-    order = page_order(by_name)
-    ready, skipped = {}, []
-    backup_bad = False                          # Save Garage's backup service sent back a damaged copy of one too
-    cache_of = {n: slotreuse.scope(console_dir(), owner, title, n) for n in order}
-    for n in order:                             # what can be read without a decrypt job
-        try:
-            got = reuse_slot(sess, by_name[n], cache_of[n])
-        except Unreadable as u:
-            _left_out(n, u)
-            skipped.append(skipped_slot(sess, n, u.why))
-            continue
-        if got is not None:
-            ready[n] = got
-            reused += 1
+    order, ready, skipped, reused = _decrypt_first(sess, imgs, owner, title, console_dir())
     left_out = {x['file'] for x in skipped}
-    if not ready:
-        for n in order:                         # the save the page opens first, or the next one that can be read
-            if n in left_out:
-                continue
-            try:
-                ready[n] = decrypt_now(sess, by_name[n], cache_of[n])
-                break
-            except Unreadable as u:             # left as it is: the PS5 gets its own copy back unchanged
-                _left_out(n, u)
-                skipped.append(skipped_slot(sess, n, u.why))
-                left_out.add(n)
-                backup_bad = backup_bad or u.backup
-    if not ready:
-        if skipped:
-            whys = {s['why'] for s in skipped}
-            bad = 'decrypt_bad_backup' if backup_bad else 'decrypt_bad'     # the backup service sent a damaged copy too
-            raise Fail(bad if 'damaged' in whys else 'decrypt_failed' if 'decrypt' in whys
-                       else 'save_layout_changed' if 'layout' in whys else 'story_slots_empty',
-                       ', '.join(s['file'] for s in skipped))
-        raise Fail('no_story_slot')
     slots = list(ready.values()) + [waiting_slot(n) for n in order if n not in ready and n not in left_out]
     slots.sort(key=lambda s: s['file'])
     try:                                        # a time param.sfo couldn't give: the PS5's header of the file
@@ -4944,6 +5316,8 @@ def decrypt_error(e, t0=None):
         code, detail = GARLIC_REFUSED.get(e.reason, 'internal'), str(e)
     elif isinstance(e, garlic.ResultPending):
         code, detail = 'garlic_result_pending', str(e)
+    elif isinstance(e, garlic.FrontDown):
+        code, detail = 'backup_unreachable', str(e)
     elif isinstance(e, garlic.QueueWaitOver):
         code, detail = 'garlic_queue_cap', str(e)
     elif isinstance(e, (garlic.Unavailable, garlic.JobTimedOut)):
@@ -5046,9 +5420,11 @@ def decrypt_note(info, news):
         # 1.59.4: waiting for GarlicSaves' free queue to reopen (or its limit to pass), the backup service busy too
         stage = 'waitClosed' if wait['why'] == 'closed' else 'waitLimited'
     pos = info.get('position') if service == 'garlic' and status is None else news.get('position')
+    svcs = wait.get('services') if wait is not None else None
     info.update(stage=stage, position=pos if stage == 'queue' and isinstance(pos, int) and pos > 0 else None,
                 pool=bool(news.get('by')) and 'pool' in str(news.get('by')),
-                waiting=wait.get('waiting') if wait is not None and isinstance(wait.get('waiting'), int) else None)
+                waiting=wait.get('waiting') if wait is not None and isinstance(wait.get('waiting'), int) else None,
+                services=[str(s) for s in svcs if s] if isinstance(svcs, (list, tuple)) and len(svcs) > 1 else None)
 
 
 def decrypt_info(slot, now=None):
@@ -5070,7 +5446,9 @@ def decrypt_info(slot, now=None):
     return {'stage': stage, 'position': pos, 'pool': pool, 'try': info.get('attempt') or 1,
             'tries': info.get('tries') or DECRYPT_TRIES, 'garlic': bool(info.get('garlic')),
             'waited': max(0, int(now - asked)) if asked is not None else None,
-            **({'waiting': info.get('waiting')} if state == 'running' and stage in ('waitClosed', 'waitLimited') else {})}
+            **({'waiting': info.get('waiting')} if state == 'running' and stage in ('waitClosed', 'waitLimited') else {}),
+            **({'services': info.get('services')} if state == 'running' and stage in ('waitClosed', 'waitLimited')
+               and info.get('services') else {})}
 
 
 def _decrypt_done(slot):
@@ -5156,6 +5534,11 @@ def decrypts_idle(timeout=None):
 
 
 def _decrypt_worker():
+    with AWAKE.keep():                          # awake-161: awake while saves wait or are decrypted in the background
+        _decrypt_worker_loop()
+
+
+def _decrypt_worker_loop():
     while True:
         with LOCK:
             if not DECRYPTS['queue']:
@@ -5262,11 +5645,44 @@ def take_decrypted(src, dest):
         log('Could not take the decrypted copy over: %s' % e)
 
 
-def job_retry_decrypt():
-    """Retry GarlicSaves decryption on the latest already-downloaded session without reconnecting to the PS5."""
+def kept_decrypt_target(backup, name=None):
+    """retrydec-161: a download Open a save on this computer lists, to decrypt there (POST /api/retry-decrypt with
+    backup): _decrypt_left's answer for "<console>/<date>" (offline_backups; never a recovered copy), with 'console'
+    its PS5's folder and 'want' the image of the story save name (SARC0003, memory.dat) asked for, or None. bad_slot
+    for a download that isn't there, the download open now (its saves are decrypted as they are opened), or a name
+    that isn't one of its story saves; no_pending_download when nothing is left to decrypt in it (or name has a copy)."""
+    if not isinstance(backup, str) or not re.fullmatch(r'[0-9a-fA-F]{12}/[0-9]{8}-[0-9]{6}', backup):
+        raise Fail('bad_slot')
+    sess = offline_backups().get(backup)
+    with LOCK:
+        active = STATE.get('session') if not STATE.get('localEdit') else None
+    if sess is None or (active and source_snapshot(Path(active)) == sess):
+        raise Fail('bad_slot')
+    p = _decrypt_left(sess)
+    if p is None:
+        raise Fail('no_pending_download')
+    want = None
+    if name is not None:
+        if not isinstance(name, str) or not re.fullmatch(r'SARC[0-9]{4}|memory\.dat', name):
+            raise Fail('bad_slot')
+        want = next((f for f in p['slotImgs'] if inner_name(f.name) == name), None)
+        if want is None:
+            raise Fail('bad_slot')
+        if want not in p['waiting']:
+            raise Fail('no_pending_download')
+    elif not p['waiting']:
+        raise Fail('no_pending_download')
+    return dict(p, console=sess.parent.parent, want=want)
+
+
+def job_retry_decrypt(backup=None, name=None):
+    """Retry GarlicSaves decryption on the latest already-downloaded session without reconnecting to the PS5.
+    retrydec-161 (GitHub #411): backup, a download Open a save on this computer lists ("<console>/<date>", any PS5's,
+    none chosen needed), is decrypted the same way where it is kept, without being opened: the save the page opens
+    first, or the story save name asked for (kept_decrypt_target). Its saves then open as files from that list."""
     if not backend_reachable():
         raise Fail(unreachable_code())
-    p = _pending_decrypt()
+    p = _pending_decrypt() if backup is None else kept_decrypt_target(backup, name)
     if not p:
         raise Fail('no_pending_download')
     sess, lib, imgs = p['session'], p['session'] / 'lib', p['imgs']
@@ -5284,7 +5700,13 @@ def job_retry_decrypt():
         write_whole(orig / 'sizes.json', json.dumps({f.name: f.stat().st_size for f in imgs}))
     if not (sess / 'download-entry.txt').is_file():
         (sess / 'download-entry.txt').write_text(str(p['entryId']), 'utf-8')
-    _decrypt_download(sess, lib, p['entryId'], p['owner'], p['userName'], p['title'], imgs)
+    if backup is None:
+        _decrypt_download(sess, lib, p['entryId'], p['owner'], p['userName'], p['title'], imgs)
+        return
+    want = p['want'].name if p['want'] is not None else None
+    _, ready, _, _ = _decrypt_first(sess, imgs, p['owner'], p['title'], p['console'], want=want)
+    log('%s decrypted; its saves open from the list on this computer' % ', '.join(sorted(ready)))
+    stage('decrypted')
 
 
 # ---------------- a save taken out of the send-back (1.60.1, engine/removedsaves.py) ----------------
@@ -5401,30 +5823,34 @@ def restore_session(selected_session=None):
     restorable() rules out: the player may have saved new progress since; a recovery's window starts when it was made.
     selected_session: a download ("YYYYMMDD-HHMMSS") or a recovery ("YYYYMMDD-HHMMSS/<id>") the player picked, opened
     whatever its age (the page warns about older and already sent downloads). True once a session is restored."""
-    sessions = sorted(p for p in (console_dir() / 'sessions').glob('*') if p.is_dir() and re.fullmatch(r'[0-9]{8}-[0-9]{6}', p.name))
+    # statespeed-161: the folder names only; each one is looked into (is_dir, orig/) from the newest down, only until
+    # one will do. Reading every download's folder here, under LOCK when a PS5 is chosen (_select_console), held up every
+    # other request for seconds on a slow disk.
+    sessions = sorted(p for p in (console_dir() / 'sessions').glob('*') if re.fullmatch(r'[0-9]{8}-[0-9]{6}', p.name))
     recovery = None
     automatic = not selected_session
-    if automatic:
-        # 1.60.0 (nostory-160): only a download kept whole with a story save in it. A download tried after the PS5's save
-        # was deleted (no GTA VI save there: no orig/, or no story save in it) was the newest folder, so the restore after
-        # a restart picked it, found nothing, and the download with the player's edits stayed closed.
-        sessions = [p for p in sessions if kept_download(p) and has_story_saves(p)]
     if selected_session and '/' in selected_session:
-        recovery = resolve_recovery(selected_session, snapshot_history())
+        recovery = resolve_recovery(selected_session, history_entry(selected_session))
         if not recovery:
             return
         selected_session = source_snapshot(recovery).name
     elif not selected_session:
-        recovery = resolve_recovery(active_recovery(), snapshot_history())
+        key = active_recovery()
+        recovery = resolve_recovery(key, history_entry(key))
         if recovery and not restorable(recovery_made(recovery), source_snapshot(recovery)):
             recovery = None                     # too old, sent back or from a reused download: the latest download decides
         if recovery:
             selected_session = source_snapshot(recovery).name
     if selected_session:
         sessions = [s for s in sessions if s.name == selected_session]
-    if not sessions:
+    # 1.60.0 (nostory-160): the automatic restore takes only a download kept whole with a story save in it. A download
+    # tried after the PS5's save was deleted (no GTA VI save there: no orig/, or no story save in it) was the newest
+    # folder, so the restore after a restart picked it, found nothing, and the download with the player's edits stayed
+    # closed.
+    sess = next((p for p in reversed(sessions)
+                 if (kept_download(p) and has_story_saves(p) if automatic else p.is_dir())), None)
+    if sess is None:
         return
-    sess = sessions[-1]
     try:
         made = time.mktime(time.strptime(sess.name, '%Y%m%d-%H%M%S'))
     except ValueError:
@@ -5763,8 +6189,12 @@ def job_download(reuse=False):
         if pause(wait):
             raise Fail('cancelled' if held is not None else code, detail)
     entries, users, chosen = r['entries'], r['users'], r['chosen']
-    if r['nosave'] or not entries:
+    if r['nosave']:
         raise Fail('no_gta_save')
+    if not entries:                             # 1.69.0 (GitHub #725): the worker ended before the PS5's list came, so
+        if CANCEL.is_set():                     # nothing is known about its saves; Cancel looks the same from here
+            raise Fail('cancelled')
+        raise Fail('download_failed', 'the transfer ended before the PS5 sent its list of saves')
     e = chosen_entry(entries, chosen, r.get('chosenTitle')); owner = e['owner']
     uname = next((u['name'] for u in users if u['id'].lower() == owner.lower()), 'user')
     save_dir = lib / 'Saves' / owner / e['title']
@@ -5777,7 +6207,7 @@ def job_download(reuse=False):
         if e['id'] not in r.get('reusedEntries', []):
             slotreuse.remember_download(sess, e['id'], owner, e['title'])
         else:
-            (sess / 'reused-from.txt').write_text(r['reuseDates'][e['id']], 'ascii')
+            (sess / 'reused-from.txt').write_text(r['reuseDates'][e['id']], 'utf-8')
     except (OSError, ValueError, KeyError, sqlite3.Error):
         log('This download has no reusable metadata snapshot.')
     _decrypt_download(sess, lib, e['id'], owner, uname, e['title'], imgs,
@@ -5813,6 +6243,8 @@ def patch_edits(body):
         raise ValueError('stacks must be true or false')    # the bank's opt-in to its extra 85,000 stacks
     if any(isinstance(c, dict) and not isinstance(c.get('repair', False), bool) for c in edits['money']):
         raise ValueError('repair must be true or false')    # the BuckMe limit fix (issue #19)
+    if any(isinstance(c, dict) and c.get('tier') not in (None, *money.TIERS) for c in edits['money']):
+        raise ValueError('tier must be one of ' + ', '.join(money.TIERS))    # a higher BuckMe limit (issue #774)
     if body.get('completion'):
         c = body['completion']
         if not isinstance(c, dict):
@@ -5847,6 +6279,10 @@ def patch_edits(body):
             raise ValueError('fixVariants must be true or false')
         if body['fixVariants']:
             edits['fixVariants'] = True
+    if body.get('giveTools'):
+        if not isinstance(body['giveTools'], dict):
+            raise ValueError('giveTools must be an object')
+        edits['giveTools'] = body['giveTools']
     if body.get('consumables'):                 # the Ammo tab's consumables, to the most a character carries (consumables.py)
         if not isinstance(body['consumables'], dict):
             raise ValueError('consumables must be an object')
@@ -5862,7 +6298,10 @@ def patch_edits(body):
     if body.get('outfitEditor'):                # the Custom Outfit Editor's saved-outfit slots (outfiteditor.py, experimental)
         if not isinstance(body['outfitEditor'], dict):
             raise ValueError('outfitEditor must be an object')
-        edits['outfitEditor'] = body['outfitEditor']
+        # 1.64.0 (noshow-164, GitHub #297): the save's platform, set here from the session, not the client. On Xbox a
+        # noshow='xbox' piece stays refused; on PS5/unknown the outfit's experimental switch may let it through. The
+        # client's top-level 'allowSlotClash' (slotclash-164, experimental slot-clash relax) rides through unchanged.
+        edits['outfitEditor'] = {**body['outfitEditor'], 'xbox': not is_ps5_session()}
     if body.get('equip'):                       # equip/unequip an item by hash (equip.py, experimental)
         if not isinstance(body['equip'], dict):
             raise ValueError('equip must be an object')
@@ -5887,10 +6326,29 @@ def patch_edits(body):
         if not isinstance(body['charLooks'], dict):
             raise ValueError('charLooks must be an object')
         edits['charLooks'] = body['charLooks']
+    if body.get('lookPiercings'):               # 1.62.0 (piercebuy, GitHub #400): every piercing out of the look records
+        if not isinstance(body['lookPiercings'], dict):   # (lookrepair.apply_piercings, experimental)
+            raise ValueError('lookPiercings must be an object')
+        edits['lookPiercings'] = body['lookPiercings']
     if body.get('npcDress'):                    # clothes worn now over an NPC look (npcdress.py, 1.60.0, experimental)
         if not isinstance(body['npcDress'], dict):
             raise ValueError('npcDress must be an object')
-        edits['npcDress'] = body['npcDress']
+        # 1.64.0 (noshow-164, GitHub #297): the save's platform, set here from the session; a noshow='xbox' piece stays
+        # refused on Xbox, let through (with force) on a non-Xbox target.
+        edits['npcDress'] = {**body['npcDress'], 'xbox': not is_ps5_session()}
+    if body.get('npcWear'):                     # 1.66.0 (npcwear.py, experimental): a curated NPC garment worn now (Chrome
+        if not isinstance(body['npcWear'], dict):   # Hearts pants, the reported chains), WITH its render-cache entry so the
+            raise ValueError('npcWear must be an object')   # game draws it. npcwear._norm rejects any key but experimental
+        edits['npcWear'] = body['npcWear']      # and the characters, so this is passed through plain (no xbox flag).
+    if body.get('eyeColour'):                   # 1.66.0 (eyecolour.py, experimental, GitHub #694): swap the worn eye kit
+        if not isinstance(body['eyeColour'], dict):   # to a chosen colour with its render-cache entry. eyecolour._norm
+            raise ValueError('eyeColour must be an object')   # rejects any key but experimental and the characters, so
+        edits['eyeColour'] = body['eyeColour']  # pass through plain (no xbox flag), like npcWear. Without this the eye
+                                                # colour save path got dropped server-side and returned no_change (#694).
+    if body.get('fursuit'):                     # Jason's fursuit in the player's colours (fursuit.py, experimental)
+        if not isinstance(body['fursuit'], dict):
+            raise ValueError('fursuit must be an object')
+        edits['fursuit'] = body['fursuit']
     if body.get('nails'):                       # the nail salon: keep one manicure/pedicure, or take them off (nails.py, experimental)
         if not isinstance(body['nails'], dict):
             raise ValueError('nails must be an object')
@@ -5903,6 +6361,10 @@ def patch_edits(body):
         if not isinstance(body['garage'], dict):
             raise ValueError('garage must be an object')
         edits['garage'] = body['garage']
+    if body.get('restoreSafehouse'):            # restore Jason's Key Lento house once the story is finished (safehouse.py, #499, #673, experimental)
+        if not isinstance(body['restoreSafehouse'], dict):
+            raise ValueError('restoreSafehouse must be an object')
+        edits['restoreSafehouse'] = body['restoreSafehouse']
     if body.get('raw'):
         if not isinstance(body['raw'], list):
             raise ValueError('raw must be a list')
@@ -6015,6 +6477,55 @@ def job_patch(slot_file, edits):
     stage('ready_to_upload')
 
 
+def item_limit_groups(b, detail):
+    """1.61.0 (qol_161 item 7; Discord, hvll: "my inv is full cause I added all weapon mods"): item_limit's detail
+    (money.item_detail, 'lucia: 5492 in use, 400 to add, at most 5792') with the two groups that take most of a
+    character's slots in the save as it was, '; clothing 3200, weapons 950' (invslots.status: weapons are the guns, their
+    kits and parts), so the page names them and points to both ways out, not only to Remove owned clothing. The detail
+    as it was when the inventory can't be read that way. Read only."""
+    m = re.match(r'(lucia|jason): ', detail or '')
+    if not m:
+        return detail
+    try:
+        import invslots
+        groups = (invslots.status(b).get(m.group(1)) or {}).get('groups')
+    except Exception:                           # the refusal is said all the same, without the groups
+        return detail
+    if not groups:
+        return detail
+    return '%s; clothing %d, weapons %d' % (detail, groups.get('clothing', 0), groups.get('weapons', 0))
+
+
+def _charlooks_custom_store():
+    """The added looks {'who:id': preset}, read from the data folder the first time (1.69.0)."""
+    import charlooksadd
+    with LOCK:
+        if CHARLOOKS_CUSTOM['folder'] != DATA:
+            CHARLOOKS_CUSTOM['folder'] = DATA
+            CHARLOOKS_CUSTOM['items'] = charlooksadd.Kept(DATA).load()
+        return CHARLOOKS_CUSTOM['items']
+
+
+def charlooks_customs():
+    """This session's custom looks as {(who, id): preset}, for charlooks.session_scope."""
+    return {tuple(k.split(':', 1)): p for k, p in _charlooks_custom_store().items()}
+
+
+def _charlooks_custom_entry(p):
+    """The list entry for one session custom look, the same shape the presets page renders for a generated look
+    (charlooks._short), with 'custom' so the page tags it as a this-session add."""
+    import charlooks
+    return {**charlooks._short(p), 'custom': True, 'who': p['who']}
+
+
+def _charlooks_custom_list(store):
+    """{who: [entry]} of every session custom look, for the page to redraw the list after an add/remove/clear."""
+    out = {w: [] for w in ('lucia', 'jason')}
+    for key, p in store.items():
+        out[p['who']].append(_charlooks_custom_entry(p))
+    return out
+
+
 def patch_prepare(slot_file, edits):
     """A save's edits applied in its mod/ copy, ready to encrypt: {'slot', 'mod', 'edits', 'plog'}; None when the session
     keeps edits on this computer (an encrypted-file session: saved already, stage local_saved)."""
@@ -6029,16 +6540,22 @@ def patch_prepare(slot_file, edits):
     src = Path(slot['dir']) / slot['inner']
     orig = src.read_bytes()
     try:
-        data, plog = savedit.apply(orig, edits)
+        # 1.65.0 (kerosene-165): this session's pasted custom looks resolve as presets for this write only
+        # (charlooks.session_scope); they are never merged into the module PRESETS other sessions share.
+        import charlooks
+        with charlooks.session_scope(charlooks_customs()):
+            data, plog = savedit.apply(orig, edits)
     except money.SaveError as e:                     # its detail, when it has one, names the item it was about; a
         # bad_request's names the part of the edit and the field (savedit.named), its part goes to the page too
-        raise Fail('save_' + str(e), str(getattr(e, 'detail', '') or ''),
-                   getattr(e, 'part', None), getattr(e, 'field', None))
+        detail = str(getattr(e, 'detail', '') or '')
+        if str(e) == 'item_limit':
+            detail = item_limit_groups(orig, detail)
+        raise Fail('save_' + str(e), detail, getattr(e, 'part', None), getattr(e, 'field', None))
     for x in plog:                                   # picks left out (a saved outfit no longer offered): in the job's log too
         if x.get('skippedPicks'):
             log('Skipped: %s' % x['label'])
         if x.get('what') == 'charlooks' and x.get('note'):   # a look written without its render cache (1.58.0, looksfix)
-            log(str(x['note']))
+            log_lines(str(x['note']))
     if not plog:
         raise Fail('no_change')
     if slot['file'] == savedit.AUTOSAVE_FILE and len(data) > savedit.AUTOSAVE_MAX:
@@ -6112,12 +6629,29 @@ def date_edited(mod, name):
     return when
 
 
+def fresh_revision_state():
+    """state.freshRevision for the page: {'on', 'forced' (SAVEGARAGE_FRESH_REVISION decides, not the switch)}."""
+    return {'on': encsave.fresh_revision_on(), 'forced': encsave.fresh_revision_env() is not None}
+
+
+def set_fresh_revision(body):
+    """POST /api/freshrevision/settings: {"on": true | false}. Off is the default, so off removes the entry."""
+    on = body.get('on')
+    if not isinstance(on, bool):
+        raise ValueError('on must be true or false')
+    if on:
+        save_config(**{FRESH_REVISION_SETTING: True})
+    else:
+        save_config(remove=(FRESH_REVISION_SETTING,))
+    return fresh_revision_state()
+
+
 def fresh_revision(mod, name, when):
-    """1.58.0, Experimental, off unless SAVEGARAGE_FRESH_REVISION=1 (research cloudsize-158, GitHub #218 and #319): the
+    """1.58.0, Experimental, only with the player's switch on (1.69.0, fresh_revision_state; cloudsize-158, #218, #319): the
     edited save's param.sfo given a new SAVEDATA_REVISION, its PARAMS time when (date_edited's, else now) and its commit
     count one more, as a game save gives it (encsave.refresh_revision). Without it a send-back keeps the revision of the
     save it was made from with other contents, which may be why a PS Plus cloud copy made after it won't download back
-    (CE-107174-0). Logged while it is on; nothing else changes. Returns refresh_revision's info, or None."""
+    (CE-107174-0). Nothing else changes. Returns refresh_revision's info, or None."""
     if not encsave.fresh_revision_on():
         return None
     try:
@@ -6182,11 +6716,35 @@ def patch_finish(ready):
 
 LOCAL_PREVIOUS = {}
 SAVED_AT = 'saved-at.txt'                       # in a decrypted-edits folder: when the PS5 wrote the save (open_decrypted)
+# sendloop-162 (GitHub #444): in a decrypted-edits folder, the download on this computer the save came from, as
+# "<console>/<date>" or "<console>/<date>/<recovery id>" (the keys of offline_backups and _resolve_offline_recovery)
+FROM_DOWNLOAD = 'from-download.txt'
+FROM_DOWNLOAD_RE = re.compile(r'([0-9a-fA-F]{12})/([0-9]{8}-[0-9]{6}(?:/[0-9a-f]{24})?)')
 SESSION_FIELDS = ('session', 'slots', 'user', 'users', 'title', 'fileCount', 'selectionId',
-                  'entryId', 'readyToUpload', 'skipped', 'reuseSummary', 'platform', 'encrypted', 'titleCopy', 'removedSaves')
+                  'entryId', 'readyToUpload', 'skipped', 'reuseSummary', 'platform', 'encrypted', 'titleCopy', 'removedSaves',
+                  'localFrom')
 
 
-def open_decrypted(filename, data, subtitle='', platform=None, saved_at=None, encrypted=None, in_job=False, note_key=None):
+def local_from(key):
+    """sendloop-162 (GitHub #444): state.localFrom for a file open on its own that is a save of a download kept on this
+    computer: {'host': the PS5 it came from, 'session': what POST /api/open-history takes}, else None. With it the page
+    sends the edited file back in that download (the Data Transfer copy, account and save folders a send-back needs are
+    all kept in it), so a player whose PS5 save is deleted needn't download again, which would find nothing."""
+    m = FROM_DOWNLOAD_RE.fullmatch(key) if isinstance(key, str) else None
+    return {'host': m.group(1).upper(), 'session': m.group(2)} if m else None
+
+
+def read_from_download(folder):
+    """The download a file edited here came from (FROM_DOWNLOAD in its decrypted-edits folder), or None."""
+    try:
+        key = (Path(folder) / FROM_DOWNLOAD).read_text('utf-8').strip()
+    except (OSError, UnicodeError):
+        return None
+    return key if local_from(key) else None
+
+
+def open_decrypted(filename, data, subtitle='', platform=None, saved_at=None, encrypted=None, in_job=False, note_key=None,
+                   from_download=None):
     """Open a decrypted save on its own (localEdit). platform, for a save that came from another platform or with its
     container (docs/API.md, "Saves from other platforms"): {'info': what state.platform shows, 'container': the ASAV it
     came in or None, 'base': the profile zip it came from or None}; kept in the session's platform/ folder, so the
@@ -6196,7 +6754,9 @@ def open_decrypted(filename, data, subtitle='', platform=None, saved_at=None, en
     what its export needs (enc_keep lays it out: the image, its whole decrypted folder and info.json); copied into the
     session's encrypted/ folder, and state.encrypted says what it is. in_job: called from the job that decrypted it, which
     is the job running then. note_key: the key of the save's own name and note (slotnotes.py) when the file is a save of
-    a download, or a file edited here opened again, so its note follows it; else the file has a key of its own."""
+    a download, or a file edited here opened again, so its note follows it; else the file has a key of its own.
+    from_download (sendloop-162): the download on this computer the save is from (FROM_DOWNLOAD's key), kept in the
+    folder so opening the edited file again knows it too, and given to the page as state.localFrom."""
     if not re.fullmatch(r'SARC[0-9]{4}|memory\.dat', filename):
         raise Fail('invalid_recovery_file')
     validate_recovery(data)
@@ -6214,13 +6774,19 @@ def open_decrypted(filename, data, subtitle='', platform=None, saved_at=None, en
         folder.mkdir(parents=True)
         (folder / filename).write_bytes(data)
         slotnotes.write_key_file(dest, note_key)
+        came_from = local_from(from_download)
+        if came_from:
+            try:
+                (dest / FROM_DOWNLOAD).write_text(from_download, 'utf-8')
+            except OSError:                     # the file is still sent the usual way, with one download first
+                came_from = None
         slot = read_slot(name, folder, standalone=True)
         if subtitle:
             slot['subtitle'] = subtitle
         slot['savedAt'] = savetimes.checked(saved_at)
         if slot['savedAt']:
             try:
-                (dest / SAVED_AT).write_text(slot['savedAt'], 'ascii')
+                (dest / SAVED_AT).write_text(slot['savedAt'], 'utf-8')
             except OSError:                     # the list of edited saves goes without it
                 pass
         public = platform_keep(dest, filename, opened, platform) if platform else None
@@ -6231,7 +6797,7 @@ def open_decrypted(filename, data, subtitle='', platform=None, saved_at=None, en
         LOCAL_PREVIOUS.update({key: STATE.get(key) for key in SESSION_FIELDS})
         STATE.update(localEdit=True, session=str(dest), slots=[slot], user=None, users=[], title=None, fileCount=1,
                      selectionId=secrets.token_hex(12), entryId=None, readyToUpload=False, skipped=[], reuseSummary=None,
-                     platform=public, encrypted=enc, titleCopy=None, removedSaves=[])
+                     platform=public, encrypted=enc, titleCopy=None, removedSaves=[], localFrom=came_from)
         CACHE.clear()
 
 
@@ -6412,6 +6978,23 @@ def backup_saves(session):
     return {name: {'title': s['title'], 'savedAt': s['savedAt']} for name, s in saves.items()}
 
 
+def kept_waiting(key, session):
+    """retrydec-161: the story saves of the download key ("<console>/<date>", never a recovered copy) that aren't
+    decrypted yet, {name (SARC0003, memory.dat): when the PS5 wrote it, from the download's headers, or None}; Open a
+    save on this computer decrypts one there (POST /api/retry-decrypt with backup and name). {} when there are none."""
+    if not isinstance(key, str) or not re.fullmatch(r'[0-9a-fA-F]{12}/[0-9]{8}-[0-9]{6}', key):
+        return {}
+    p = _decrypt_left(session)
+    if not p or not p['waiting']:
+        return {}
+    rows = [{'file': f.name, 'savedAt': None} for f in p['waiting']]
+    try:
+        savetimes.fill_from_headers(rows, session / 'lib', p['entryId'])
+    except Exception as exc:                    # the names go without their times
+        log('Could not read when the saves were written: %r' % exc)
+    return {inner_name(r['file']): r['savedAt'] for r in rows}
+
+
 def backup_slots(session):
     """A download's decrypted story saves: {file name: mission title}."""
     return {name: s['title'] for name, s in backup_saves(session).items()}
@@ -6431,12 +7014,12 @@ def local_edit_files():
             except (OSError, ValueError, AttributeError):
                 source = None
             try:
-                saved = savetimes.checked((f.parents[1] / SAVED_AT).read_text('ascii').strip())
+                saved = savetimes.checked((f.parents[1] / SAVED_AT).read_text('utf-8').strip())
             except (OSError, ValueError):
                 saved = None
             key = file_note_key(f.parents[1], f.name)
             entries.append({'id': f.parents[1].name, 'name': f.name, 'modified': int(f.stat().st_mtime),
-                            'platform': source if source in ('ps5', 'xbox', 'victory', 'whiplash', 'pcport') else None, 'savedAt': saved,
+                            'platform': source if source in ('ps5', 'xbox', 'victory', 'whiplash', 'pcport', 'vodka') else None, 'savedAt': saved,
                             'encrypted': (f.parents[1] / ENC_DIR / 'info.json').is_file(),
                             'noteKey': key, 'note': note_store().get(key)})      # 1.58.0 (#306): its own name and note
     return sorted(entries, key=lambda e: e['modified'], reverse=True)
@@ -6532,7 +7115,7 @@ def delete_local_item(kind, item_id):
                 _clear_session_fields(LOCAL_PREVIOUS)
             ptr = device_dir / 'active-recovery.txt'
             try:
-                if ptr.is_file() and ptr.read_text('ascii').strip().startswith(target.name + '/'):
+                if ptr.is_file() and ptr.read_text('utf-8').strip().startswith(target.name + '/'):
                     ptr.unlink(missing_ok=True)
             except (OSError, UnicodeError):
                 pass
@@ -6558,7 +7141,7 @@ def delete_local_item(kind, item_id):
                 _clear_session_fields(LOCAL_PREVIOUS)
             ptr = device_dir / 'active-recovery.txt'
             try:
-                if ptr.is_file() and ptr.read_text('ascii').strip() == recovery_key(target):
+                if ptr.is_file() and ptr.read_text('utf-8').strip() == recovery_key(target):
                     ptr.unlink(missing_ok=True)
             except (OSError, UnicodeError):
                 pass
@@ -6682,14 +7265,17 @@ def crypto_kw(key, op, check=None, progress=True, report=None):
     def tell(info):
         service = info.get('service') or 'garlic'
         fb = getattr(_garlic_side(), 'fallback', None)   # the save-crypto fallback (own console, backup, or the chain)
-        if OWN is not None and service in ('backup', 'both') and fb is OWN:
-            service = {'backup': 'worker', 'both': 'bothWorker'}[service]     # the user's own PS5 is GarlicSaves' fallback
+        # the user's own PS5 is GarlicSaves' fallback, bare or as the chain member that worked (the SERVICE names it):
+        # name it the worker, so Velocity folded into the chain doesn't stop the page saying the PS5 did it
+        own_fb = OWN is not None and (fb is OWN or getattr(fb, 'SERVICE', None) == getattr(OWN, 'SERVICE', None))
+        if own_fb and service in ('backup', 'both'):
+            service = {'backup': 'worker', 'both': 'bothWorker'}[service]
         # when a fallback worked (service 'backup' or 'both'), name which off-device one, so the page can say it was
         # a community console in the pool and not the maintainer backup (state.job.crypto[key].by). The chain's
         # SERVICE is the member that worked; the own console isn't off-device (it was remapped to 'worker' above).
         by = getattr(fb, 'SERVICE', None) if service in ('backup', 'both') else None
-        entry = {'op': op, 'service': service, 'by': by, 'status': info.get('status'),
-                 'position': info.get('position'), 'eta': info.get('eta')}
+        entry = {'op': op, 'service': service, 'by': by, 'at': crypt_service_key(service, by),
+                 'status': info.get('status'), 'position': info.get('position'), 'eta': info.get('eta')}
         if info.get('back') and service in ('garlic', 'both'):
             entry['back'] = True                # 1.59.1: back at GarlicSaves, the backup service being busy
             if info.get('backWhy') in ('priority', 'workers'):
@@ -6698,6 +7284,17 @@ def crypto_kw(key, op, check=None, progress=True, report=None):
         if isinstance(w, dict) and w.get('why') in ('closed', 'limited'):
             # 1.59.4: waiting for GarlicSaves (its free queue closed, or its limit) with the backup service busy too
             entry['wait'] = {'why': w['why'], 'waiting': w['waiting'] if isinstance(w.get('waiting'), int) else None}
+            # 1.68.0 (velofreewait-168): the ordered fallback services the job cycles through (Velocity, then the Save
+            # Garage backup), and which one is being tried right now, so the page's service rail and words name it and
+            # don't read as idling on a closed GarlicSaves queue. Only present when there is more than one (a chain).
+            svcs = w.get('services')
+            if isinstance(svcs, (list, tuple)) and len(svcs) > 1:
+                entry['wait']['services'] = [str(s) for s in svcs if s]
+                if w.get('now'):
+                    entry['wait']['now'] = str(w['now'])
+        again = info.get('backupIn')
+        if isinstance(w, dict) and isinstance(again, int) and not isinstance(again, bool) and again >= 0:
+            entry['backupIn'] = again           # 1.62.0: the busy backup is asked again in this many seconds
         if not progress:
             try:
                 report(entry)
@@ -6781,8 +7378,8 @@ def import_slot(sess, slot, enc):
         return enc['path']
     try:
         slotreuse.remember_pair(enc['cache'], enc['path'], enc['mod'], slot['account'])
-    except (OSError, ValueError):
-        log('Could not cache the packaged slot.')
+    except Exception as exc:                    # 1.69.0 (GitHub #767): only a copy for next time: never the job's failure
+        log('Could not cache the packaged slot: %r' % exc)
     return enc['path']
 
 
@@ -6965,7 +7562,11 @@ def job_repack(files, selection):
         log('Re-pack for PS Plus cloud: %s (%s).' % (name, ', '.join(rows[name]['problems'])))
         # encrypted at the send-back, as an edit is (1.56.0); 1.57.0: checked on a copy made beside it, then put in place
         # with what it changed and its mark together or not at all, as Save edits does (patch_finish, issue #276)
-        stage_folder(slot['dir'], mod, lambda work: prepare_encrypt(work, slot))
+
+        def fill(work):                         # the save's own time stays; param.sfo's time and revision go with it
+            fresh_revision(work, name, encsave.container_time(str(work)))
+            prepare_encrypt(work, slot)
+        stage_folder(slot['dir'], mod, fill)
         changes = [{'kind': 'stat', 'label': REPACK_LABEL, 'from': '', 'to': 'done'}]
         swap_in(mod, saved_edit_files(sess, slot, {}, changes, None), encrypt_pending_path(sess, slot['file']))
         with LOCK:
@@ -6993,16 +7594,115 @@ def poll_digest(path):
     return _poll_digest(path, (status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns))
 
 
-def snapshot_history():
+def snapshot_history(cached=False, wait=True):
     """The chosen PS5's downloads on this computer, {date: folder}: every one whose original is kept (kept_download),
-    decrypted or not."""
+    decrypted or not. cached (statespeed-161, for /api/state only): the list read up to SCAN_TTL seconds ago, unless
+    Save Garage changed a download since (scans_changed) or the sessions folder changed (scan_cached); wait as
+    scan_cached's. What a request acts on (open, delete, send) always reads the folder again."""
+    if not STATE.get('console') or STATE.get('localEdit'):
+        return {}
+    root = console_dir() / 'sessions'
+    if cached:
+        return dict(scan_cached('history', str(root), folder_stamp(root), lambda: _history_of(root), wait=wait))
+    return _history_of(root)
+
+
+def _history_of(root):
     history = {}
-    if STATE.get('console') and not STATE.get('localEdit'):
-        for root in (console_dir() / 'sessions',):
-            for path in root.glob('????????-??????'):
-                if kept_download(path):
-                    history.setdefault(path.name, path)
+    for path in root.glob('????????-??????'):
+        if kept_download(path):
+            history.setdefault(path.name, path)
     return history
+
+
+def history_entry(key):
+    """{date: folder} for the one download a recovery key ("YYYYMMDD-HHMMSS/<id>") or a date names, when it is kept
+    (kept_download): what resolve_recovery needs from snapshot_history(), without reading every download's folder
+    (statespeed-161: on a slow disk that walk held LOCK for seconds after choosing a PS5)."""
+    if not STATE.get('console') or STATE.get('localEdit') or not isinstance(key, str):
+        return {}
+    date = key.split('/')[0]
+    if not re.fullmatch(r'[0-9]{8}-[0-9]{6}', date):
+        return {}
+    path = console_dir() / 'sessions' / date
+    return {date: path} if kept_download(path) else {}
+
+
+# ---------------- statespeed-161: the folder scans /api/state needs, kept for a few seconds ----------------
+# 1.60.1, Windows (Discord, 13 Dec 2026): GET /api/state took 10 to 18 s and the page said "Error code: internal".
+# Each poll (every second) read every download's folder (snapshot_history, kept_send's has_story_saves, offline_backups)
+# and the page's own files (pagecheck), most of it under LOCK, so on a slow disk (an antivirus scanning, a OneDrive
+# folder, a hard drive, many downloads) the polls queued up behind each other. Now /api/state reuses what it read for
+# SCAN_TTL seconds, reads outside LOCK, and once that time is up answers with the last list while a thread reads the
+# folder again. A change Save Garage makes (a job ending, a POST that opens, deletes or sends) starts over at once
+# (scans_changed); so does a change to the sessions folder itself (a download added or removed, folder_stamp).
+SCAN_TTL = 15.0
+SCANS = {'gen': 0, 'entries': {}, 'busy': set()}
+SCAN_GATE = threading.Lock()                    # never held while a folder is read
+_SCAN_ONE = {}                                  # name -> Lock: one synchronous read of a kind at a time
+
+
+def scans_changed():
+    """What /api/state read from the folders may be out of date now: the next answer reads them again."""
+    with SCAN_GATE:
+        SCANS['gen'] += 1
+
+
+def folder_stamp(path):
+    """The folder's own change time (a file or folder added, removed or renamed in it), or None."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def scan_cached(name, ident, version, compute, wait=True):
+    """compute()'s value, reused while what it is about (ident: the folder), its version (what is cheap to see of the
+    folder: its change time, the downloads in it) and the generation (scans_changed) are all the same: for SCAN_TTL
+    seconds as it is, after that once more while a thread computes it again. wait=False (a poll): the last value for
+    the same ident even when the version or the generation changed since, while a thread computes it again, so a poll
+    never waits for a folder to be read once there is a value; the answer to the POST that changed something
+    (wait=True) has the new one. Never call it holding LOCK."""
+    now = time.monotonic()
+    with SCAN_GATE:
+        gen = SCANS['gen']
+        e = SCANS['entries'].get(name)
+        mine = e is not None and e['ident'] == ident
+        same = mine and e['version'] == version and e['gen'] == gen
+        if same and now - e['at'] < SCAN_TTL:
+            return e['value']
+        if same or (mine and not wait):         # this answer has the last value; a thread reads the folder again
+            if name not in SCANS['busy']:
+                SCANS['busy'].add(name)
+                threading.Thread(target=_scan_again, args=(name, ident, version, gen, compute), name='scan-' + name,
+                                 daemon=True).start()
+            return e['value']
+        one = _SCAN_ONE.setdefault(name, threading.Lock())
+    with one:                                   # answers that arrive together read the folder once
+        with SCAN_GATE:
+            e, gen = SCANS['entries'].get(name), SCANS['gen']
+            if (e is not None and (e['ident'], e['version'], e['gen']) == (ident, version, gen)
+                    and time.monotonic() - e['at'] < SCAN_TTL):
+                return e['value']
+        value = compute()
+        _scan_keep(name, ident, version, gen, value)
+    return value
+
+
+def _scan_keep(name, ident, version, gen, value):
+    with SCAN_GATE:
+        if SCANS['gen'] == gen:                 # changed while it was read: not kept, the next answer reads again
+            SCANS['entries'][name] = {'ident': ident, 'version': version, 'gen': gen, 'at': time.monotonic(), 'value': value}
+
+
+def _scan_again(name, ident, version, gen, compute):
+    try:
+        _scan_keep(name, ident, version, gen, compute())
+    except Exception as e:                      # the next answer reads it itself
+        print('scan %s failed: %r' % (name, e), flush=True)
+    finally:
+        with SCAN_GATE:
+            SCANS['busy'].discard(name)
 
 
 def recovery_copies(original):
@@ -7034,7 +7734,7 @@ def recovery_key(path):
 
 def active_recovery():
     try:
-        return (console_dir() / 'active-recovery.txt').read_text('ascii').strip()
+        return (console_dir() / 'active-recovery.txt').read_text('utf-8').strip()
     except (OSError, UnicodeError):
         return ''
 
@@ -7107,31 +7807,59 @@ def original_hashes(orig, live, rows, sizes):
         return hashes
 
 
-def backup_ready(sess, user, title, entry_id, polling=False, originals_only=False):
+def backup_problem(sess, user, title, entry_id, polling=False, originals_only=False):
+    """What stops this download from being sent back: the first file of the transfer that doesn't match what was
+    downloaded, and how (its size or its contents, the original's copy or the working one), or '' when all of it does."""
     try:
         manifest = json.loads((sess / 'lib/Transfer-Metadata/manifest.json').read_text('utf-8'))
         rows = manifest[str(entry_id)]['files']
         names = {r['file'] for r in rows}
         if not rows or len(names) != len(rows) or not all(transfer_file(n) for n in names):
-            return False
+            listed = [str(r['file'])[:80] for r in rows]
+            twice, odd = sorted({n for n in listed if listed.count(n) > 1}), sorted({n for n in listed if not transfer_file(n)})
+            return "the download's list of %d files can't be used: listed twice: %s; other names: %s" % (
+                len(rows), ', '.join(twice[:3]) or 'none', ', '.join(odd[:3]) or 'none')
         live, orig = sess / 'lib/Saves' / user / title, sess / 'orig'
         sizes_file = orig / 'sizes.json'
         sizes = json.loads(sizes_file.read_text('utf-8')) if sizes_file.is_file() else {}
         hashes = original_hashes(orig, live, rows, sizes)
-        if set(hashes) != names or {p.name for p in transfer_files(orig)} != names:
-            return False
-        if not originals_only and {p.name for p in transfer_files(live)} != names:
-            return False
+        for have, what in ((set(hashes), 'recorded checksums'), ({p.name for p in transfer_files(orig)}, 'original copies')) + \
+                (() if originals_only else (({p.name for p in transfer_files(live)}, 'working copies'),)):
+            if have != names:
+                return '%s: missing %s, not expected %s' % (what, ', '.join(sorted(names - have)[:3]) or 'none',
+                                                            ', '.join(sorted(have - names)[:3]) or 'none')
         digest = poll_digest if polling else backup_digest
         for row in rows:
             name = row['file']
-            if (orig / name).stat().st_size <= 0 or digest(orig / name) != hashes[name]:
-                return False
-            if not originals_only and ((live / name).stat().st_size != int(row['size']) or digest(live / name) != row['sha256']):
-                return False
-        return True
-    except (OSError, KeyError, ValueError, TypeError, AttributeError):
-        return False
+            if (orig / name).stat().st_size <= 0:
+                return 'original copy of %s is empty' % name
+            if digest(orig / name) != hashes[name]:
+                return 'original copy of %s has other contents than when it was downloaded' % name
+            if originals_only:
+                continue
+            size = (live / name).stat().st_size
+            if size != int(row['size']):
+                return 'working copy of %s is %d bytes, expected %d' % (name, size, int(row['size']))
+            if digest(live / name) != row['sha256']:
+                return 'working copy of %s has other contents than its record' % name
+        return ''
+    except OSError as exc:                      # only the file's name: its folder is named after the PS5 account
+        return 'could not read %s: %s' % (Path(exc.filename).name if isinstance(exc.filename, str) else 'a file',
+                                          exc.strerror or type(exc).__name__)
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        return 'could not be checked: %s %s' % (type(exc).__name__, exc)
+
+
+def backup_ready(sess, user, title, entry_id, polling=False, originals_only=False):
+    return not backup_problem(sess, user, title, entry_id, polling=polling, originals_only=originals_only)
+
+
+def incomplete_backup(sess, user, title, entry_id, originals_only=False):
+    """The incomplete_backup refusal with what didn't match, for "Show details" (1.69.0, gus559 on Discord: the same
+    refusal after every new download, and the log said only its name). It is looked up again here, so a file that another
+    program held for a moment can be fine by now, which the text says."""
+    return Fail('incomplete_backup', backup_problem(sess, user, title, entry_id, originals_only=originals_only)
+                or 'checked again right after: everything matches now')
 
 
 def validate_recovery(data, template=None):
@@ -7217,7 +7945,7 @@ def job_recover(name, selection_id, data):
         # as job_patch: the Autosave goes back into a fixed 2 MiB chives.dat (a save from another platform can be bigger)
         raise Fail('save_autosave_too_big', '%d bytes, at most %d' % (len(data), savedit.AUTOSAVE_MAX), slot=slot['file'])
     if not backup_ready(sess, owner, title, entry_id):
-        raise Fail('incomplete_backup')
+        raise incomplete_backup(sess, owner, title, entry_id)
     if not slot.get('modified') and data == slot_bytes(slot):
         # The template already contains exactly the requested content.
         with LOCK:
@@ -7260,6 +7988,10 @@ def job_recover(name, selection_id, data):
         # so encrypt_pending keeps the sanity limit for a recovered save, MAX_RECOVERY (32 MiB).
         mod = dest / 'mod' / name
         shutil.copytree(folder, mod)
+        # 1.69.0: other contents than the save it replaces, so dated and given a revision of its own, as an edit is, with
+        # the player's switch on (Experimental); off, it goes back as before
+        if encsave.fresh_revision_on():
+            fresh_revision(mod, name, date_edited(mod, name))
         prepare_encrypt(mod, recovered)
         mark_encrypt(dest, recovered)
         if not backup_ready(dest, owner, title, entry_id):
@@ -7311,13 +8043,49 @@ def job_recover(name, selection_id, data):
     stage('ready_to_upload')
 
 
+STASH_SKIP = ('upload', 'uploaded', 'send-ready', 'snapshot-sent')
+
+
+def stash_edits():
+    """Send the originals, keep my edits (keepedits): copy the open download, its edits included, to a new download
+    folder of this PS5 (sessions/<now>, never sent back), so that putting its originals back (POST /api/restore) and
+    sending them loses nothing: the copy is opened later from the downloads list,
+    and sent with its edits. Returns {'id': the copy, as POST /api/open-history takes it}."""
+    with LOCK:
+        if JOB['status'] == 'running' or STATE.get('localEdit'):
+            raise Fail('busy')
+        sess = STATE.get('session')
+        if not sess or not STATE.get('console') or not any(x.get('modified') for x in STATE.get('slots') or []):
+            raise Fail('bad_slot')
+        src = Path(sess)
+        if src.parent.name != 'sessions':          # a recovered copy: its download folder
+            src = source_snapshot(src)
+        root = console_dir() / 'sessions'
+        t = time.time()
+        while True:
+            name = time.strftime('%Y%m%d-%H%M%S', time.localtime(t))
+            if not (root / name).exists():
+                break
+            t += 1
+    dest = root / name
+    try:
+        shutil.copytree(src, dest, ignore=lambda d, names: [n for n in names if Path(d) == src and n in STASH_SKIP])
+        (dest / 'stashed-from.txt').write_text(src.name, 'utf-8')
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)   # keepedits: a half-copied folder must never be left for the downloads list to show as a real download
+        raise
+    scans_changed()                             # the downloads list reads the folder again
+    log('Your edits are kept in a copy of this download (%s). Open it from the downloads list to send them later.' % name)
+    return {'id': name}
+
+
 def job_restore(slot_file=None):
     """Put the original saves back into the transfer library (then send as usual to restore). slot_file: only that
     save's original, and only its edits forgotten; the other saves keep theirs (job.slotFile names it)."""
     sess = Path(STATE['session']); stage('importing', slotFile=slot_file)
     owner, title, entry = STATE['user']['id'], STATE['title'], STATE['entryId']
     if not backup_ready(sess, owner, title, entry, originals_only=True):
-        raise Fail('incomplete_backup')
+        raise incomplete_backup(sess, owner, title, entry, originals_only=True)
     targets = [s for s in STATE['slots'] if slot_file is None or s['file'] == slot_file]
     if not targets:
         raise Fail('bad_slot')
@@ -7346,7 +8114,7 @@ def job_restore(slot_file=None):
         if not live.is_file() or not filecmp.cmp(live, original, shallow=False):
             run_tool(['poc.dt_local_saves', 'import', str(sess / 'lib'), str(entry), original.name, str(original)])
     if not backup_ready(sess, owner, title, entry):
-        raise Fail('incomplete_backup')
+        raise incomplete_backup(sess, owner, title, entry)
     with LOCK:
         STATE['readyToUpload'] = True
     stage('ready_to_upload')
@@ -7396,7 +8164,24 @@ def transfer_path_note(line):
         return 'The PS5 asked for the newer kind of answer and got the older one (IPv4 send-back): its data comes over IPv4.'
     if low.startswith('[compat] legacy console info'):
         return 'The PS5 got the older kind of answer: its data comes over IPv4.'
+    # 1.61.0 (sendv4-161): Send over IPv4 on, and the PS5 asked over IPv6 (dt_source ipv4_switch_holds)
+    if low.startswith(IPV4_SWITCH_IGNORED):
+        return ('Send over IPv4 is on, but this PS5 asked over IPv6, so Save Garage answered over IPv6 as it would with '
+                'the switch off (IPv4 answers are turned down by PS5s like this).')
+    if low.startswith(IPV4_SWITCH_NO_IPV6):
+        # "newer kind of answer" and "no global IPv6 address": the page's v6Need reads these (pairhints-161)
+        return ('Send over IPv4 is on and this PS5 asked over IPv6 (the newer kind of answer), but this computer has no '
+                'IPv6 address on the network it uses for the PS5 (no global IPv6 address, and no link-local one), so it '
+                'gets the IPv4 answer. PS5s like this usually turn it down (NW-102265-6).')
+    if low.startswith(IPV4_SWITCH_UNREAD):
+        return ('Send over IPv4 is on and this PS5 asked over IPv6, but this computer\'s network adapters couldn\'t be '
+                'read, so it gets the IPv4 answer.')
     return None
+
+
+IPV4_SWITCH_IGNORED = '[compat] send over ipv4 is on, but the ps5 asked over ipv6'
+IPV4_SWITCH_NO_IPV6 = '[compat] send over ipv4 is on and the ps5 asked over ipv6, but this computer has no ipv6 address'
+IPV4_SWITCH_UNREAD = '[compat] send over ipv4 is on and the ps5 asked over ipv6, and this computer\'s network adapters'
 
 
 def ps5_answer(low):
@@ -7459,6 +8244,10 @@ def registry_note(line):
         return None
     return 'The PS5 asked for account registry value %s (type %s): %s' % (
         m[2], m[3], 'the download has none, sent empty' if m[1] else 'sent the one from the download')
+
+
+# stopwhy-169: the account registry value only a PS5 sold for Japan asks for (issue #43), when the download has none
+NO_REGION_VALUE = re.compile(r'\[compat\] no registry value cmd=0xb5 .*\bkey=0x8c0\b')
 
 
 UPLOAD_RECEIPT_WAIT = 120
@@ -7559,6 +8348,19 @@ def upload_fallback_event(line):
     except ValueError:
         return None
     return event if isinstance(event, dict) and event.get('issue') == 'ipv6_stall' else None
+
+
+def upload_settings_refused(line):
+    """dt_source's "[refused] {...}" line (consettings-161, GitHub #436): the PS5 asked for a console setting, so Console
+    Settings is ticked in Data Transfer, and the source sent nothing for it and ended the transfer: {'issue':
+    'console_settings_ticked', 'channel': 'data' | 'control', 'cmd': '0xb4', 'files': n}, or None for any other line."""
+    if not line.startswith('[refused] '):
+        return None
+    try:
+        event = json.loads(line[len('[refused] '):])
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and event.get('issue') == 'console_settings_ticked' else None
 
 
 # The PS5s that send back over IPv4 (config.json "sendIpv4": {hostId: {"at": epoch seconds, "worked": bool}}): set when
@@ -7704,6 +8506,14 @@ def ipv6_path(c):
     if not net or net['global']:
         return None
     return {'adapter': net['adapter']}
+
+
+def global_advertise_ok(net):
+    """Whether Send over global IPv6 (issue #56) can point the PS5 at a global data address. True when this computer is
+    known to have a global IPv6 address on the adapter facing the PS5, or when its adapters couldn't be read (net is
+    None: let the transfer tool try, as before). False only when the computer is known to have no global IPv6 there:
+    advertising 'global' then gives the PS5 an address it can't reach and the send never connects (youri041202)."""
+    return not (net is not None and not net.get('global'))
 
 
 def stall_detail(minutes, files, total, echo_done, catalogue):
@@ -7853,11 +8663,12 @@ def encrypt_for_send(sess):
     stage('encrypting' if todo else 'preparing', encrypts=len(todo))
     if todo:
         if not backup_ready(sess, STATE['user']['id'], STATE['title'], STATE['entryId'], originals_only=True):
-            raise Fail('incomplete_backup')     # before anything is sent to be encrypted
+            # before anything is sent to be encrypted
+            raise incomplete_backup(sess, STATE['user']['id'], STATE['title'], STATE['entryId'], originals_only=True)
         encrypt_pending(sess)
         stage('preparing', slotFile=None, slotIndex=None, slotCount=None)
     if not backup_ready(sess, STATE['user']['id'], STATE['title'], STATE['entryId']):
-        raise Fail('incomplete_backup')
+        raise incomplete_backup(sess, STATE['user']['id'], STATE['title'], STATE['entryId'])
     return len(todo)
 
 
@@ -7970,13 +8781,31 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
         ipv4 = True
         log('Sending over IPv4 for this PS5: an earlier send over IPv6 got no data connection from it, so Save Garage '
             'remembers IPv4 for it. Turn off Send over IPv4 on the Send back step to try IPv6 again.')
-    elif ipv4:                  # IPv4 send-back (issue #48): every PS5 gets the answer 1.30.0 gave, the data comes over IPv4
-        log('IPv4 send-back is on (Experimental): the PS5 gets the older kind of answer, with its data over IPv4.')
+    elif ipv4:                  # IPv4 send-back (issue #48): the answer 1.30.0 gave, the data comes over IPv4
+        # 1.61.0 (sendv4-161): only for a PS5 that asks for the older answer, or one this computer has no IPv6 address
+        # for: a PS5 that asks over IPv6 turns the IPv4 answer down (#7, NW-102265-6), so it gets the answer it would get
+        # with the switch off (dt_source ipv4_switch_holds). The remembered IPv4 answer above stays as it was: that PS5
+        # needed the IPv4 fallback before
+        env['DT_V6_FIRST'] = '1'
+        log('IPv4 send-back is on (Experimental): a PS5 that asks for the older kind of answer gets its data over IPv4. '
+            'A PS5 that asks over IPv6 gets the IPv6 answer when this computer has an IPv6 address on that network.')
     if ipv4:
         env['DT_FORCE_LEGACY'] = '1'
-    if global_ipv6:             # global IPv6 send-back (issue #56): advertise a global IPv6 data address, not link-local
+    # global IPv6 send-back (issue #56): advertise a global IPv6 data address, not link-local. Only when this computer
+    # actually has one on the adapter facing the PS5 (youri041202): forcing 'global' with no global address points the
+    # PS5 at an address it can't reach and the send never connects.
+    net = computer_ipv6(c['host']) if global_ipv6 and c.get('host') else None
+    if global_ipv6 and global_advertise_ok(net):
         env['DT_ADVERTISE'] = 'global'
         log('Send over global IPv6 is on (Experimental): the PS5 is pointed at this computer’s global IPv6 address for the save data.')
+    elif global_ipv6:           # asked for, but this computer has no global IPv6 there: use the normal (link-local) answer
+        log('Send over global IPv6 is on, but this computer has no main (global) IPv6 address on the network adapter it '
+            'uses for the PS5 (%s), so it would point the PS5 at an address it can’t reach. Save Garage is using its '
+            'normal answer instead. For global IPv6 to work, the router or a phone hotspot has to give this computer a '
+            'global IPv6 address on that network.' % (net.get('adapter') if net else 'unknown adapter'))
+        if DT_ADVERTISE:        # a pinned data address still applies for a helper or relay in front of this device
+            env['DT_ADVERTISE'] = DT_ADVERTISE
+            log('Send-back data address pinned to %s (SAVEGARAGE_DT_ADVERTISE).' % DT_ADVERTISE)
     elif DT_ADVERTISE:          # a pinned data address (SAVEGARAGE_DT_ADVERTISE): a helper or relay in front of this device
         env['DT_ADVERTISE'] = DT_ADVERTISE
         log('Send-back data address pinned to %s (SAVEGARAGE_DT_ADVERTISE).' % DT_ADVERTISE)
@@ -8053,6 +8882,10 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
     # show it is stuck there: a PS5 that reaches the link-local address connects within a second and never sees it.
     no_global_known = False
     link_local_answer = False
+    # 1.61.0 (sendv4-161): Send over IPv4 is on, the PS5 asked over IPv6 and this computer has no IPv6 address for it, so
+    # the IPv4 answer stays: the card (ipv4_no_ipv6) shows at once, before the PS5 turns that answer down, and stays over
+    # its connections until a file comes
+    v4_card = None
 
     def no_global_card():
         nonlocal no_global_ipv6
@@ -8068,6 +8901,12 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
             hint['ipv4Tried'] = True
         stage('waiting_console', hint=hint)
     unsupported = False
+    # stopwhy-169 (CE-120064-3): what this try showed besides a save left on the PS5, for the card of a close before any
+    # file (JOB['stopWhy']): the PS5 asked for the value only a PS5 sold for Japan asks for and the download has none, or
+    # Data Transfer runs as another account than the one the saves go to ({'signedIn': that user's name, or None})
+    no_region = False
+    other_account = None
+    account_said = None
     disconnects = 0
     searched = False
     pending_b2 = False
@@ -8138,7 +8977,34 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
             # a note for the hint of a close before any file. The source ends the control connection after a request it
             # doesn't support, so the PS5 closes on a new one: the note waits for that close, or goes with a file.
             unsupported = True
+            no_region = no_region or bool(NO_REGION_VALUE.match(low))
             log(line)
+        if low.startswith('[pairing] cached console approval'):
+            who = transfer_account(lib)
+            target_id = str(user['id']).lower()
+            if who and target_id in who[1]:     # without the account the saves go to there is nothing to compare
+                runs_as = who[0].get('id')
+                other_account = None if runs_as == target_id else {'signedIn': who[0].get('name')}
+                said = ('the account the saves go to' if not other_account else
+                        'another user of this PS5, not the one the saves go to' if runs_as else
+                        'an account this download does not know, not the one the saves go to')
+                if said != account_said:        # once, not on each of the PS5's tries; never a name or an ID
+                    account_said = said
+                    log('Data Transfer on the PS5 runs as %s.' % said)
+        refusal = upload_settings_refused(line)
+        if refusal is not None:
+            # consettings-161 (GitHub #436, #244): Console Settings is ticked. The send tool sent no setting and ended the
+            # transfer; the send ends here, before the PS5 tries again. The PS5 asks for its settings after the last save
+            # file (#244), so the card says whether the save files had gone across first.
+            sent = files or (refusal.get('files') if isinstance(refusal.get('files'), int) else 0)
+            log('The PS5 asked for its console settings (%s on the %s connection): Console Settings is ticked in Data '
+                'Transfer. Save Garage never sends console settings, so it sent none and ended the transfer%s.'
+                % (refusal.get('cmd') or '0xb4', refusal.get('channel') or 'data',
+                   ' after %d of %d save files had gone across' % (min(sent, total), total) if sent else
+                   ', before any save file'))
+            raise Fail('console_settings_ticked', '%s on the %s connection, %d of %d files sent'
+                       % (refusal.get('cmd') or '0xb4', refusal.get('channel') or 'data', min(sent, total), total),
+                       info={'afterFiles': bool(sent), 'files': min(sent, total), 'total': total})
         event = upload_fallback_event(line)
         if event is not None:
             secs, where = event.get('seconds') or 20, {'global': 'global', 'local-only': 'local-only (fd..)'}.get(
@@ -8181,6 +9047,12 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
             remember_ipv6_answer(c, 'reached')
         if low.startswith(NO_GLOBAL_IPV6[0]):
             no_global_known = True
+        if low.startswith(IPV4_SWITCH_NO_IPV6) and not files:
+            v4_card = {'code': 'ipv4_no_ipv6', 'platform': sys.platform}
+            with LOCK:
+                JOB['hint'] = v4_card
+        elif low.startswith(IPV4_SWITCH_IGNORED):
+            v4_card = None                      # this computer has an IPv6 address for the PS5 now
         if (low.startswith('[compat] no data connection ') and not data_seen
                 and ('after the answer: it advertised a link-local' in low
                      or 'after the answer: it advertised a local-only' in low)):
@@ -8239,7 +9111,7 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
                 remember_ipv4(c, worked=True)
                 if fell_back:
                     log('The PS5 opened its data connection over IPv4 after the switch.')
-            stage('console_connected', hint=None)
+            stage('console_connected', hint=v4_card)
         elif waiting_for_data and not files and '[cmd] session ended: connection closed' in low:
             waiting_for_data = False
             disconnects += 1
@@ -8270,7 +9142,7 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
             transfer_logged = False
             drain_until = None
             if disconnects < 2:
-                stage('console_connected', hint=None)
+                stage('console_connected', hint=v4_card)
         elif 'gfp5 id=' in low and ' path=' in low and files == 0:
             if ' type=3 ' in low:
                 if not stat_seen:
@@ -8280,7 +9152,7 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
                 if overwrite and not transfer_logged:
                     transfer_logged = True
                     log('The PS5 accepted the catalogue and started transferring save files.')
-                unsupported = False
+                unsupported = no_region = False
                 streaming = True
                 stage('transferring', hint=None, keyBusy=False)
         elif drain_until is not None and '[data] gfp5 chunk' in low:
@@ -8320,6 +9192,17 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
                 with LOCK:
                     network_hint = isinstance(JOB.get('hint'), dict)
                 if not network_hint:
+                    why = None
+                    if no_region:
+                        why = {'why': 'region'}
+                        log('This PS5 asked for a detail of the account that only a PS5 sold for Japan asks for (0x8c0), '
+                            'and no download from it has that detail for this user. That is the most likely reason it '
+                            'stopped, not a save left on it. Check that the user is signed in to PlayStation Network, '
+                            'start a download once (even if no save is found), then send back again.')
+                    elif other_account and (catalogue_sent or stat_seen):
+                        why = {'why': 'account', 'signedIn': other_account['signedIn'], 'sendTo': user['name']}
+                        log('Data Transfer runs as another account than the one the saves go to. That may be why the PS5 '
+                            'stopped: switch to that user on the PS5, then start Data Transfer again.')
                     if overwrite and not unsupported and (catalogue_sent or stat_seen):
                         hint_code = 'upload_overwrite_rejected'
                         if stat_seen:
@@ -8330,14 +9213,15 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
                         # the PS5 read what Save Garage offers and stopped without asking for a file: the PS5's "no data
                         # to transfer" (CE-120064-3, exho.service, 1.50.0), which a GTA VI save still on it causes
                         hint_code = 'upload_save_on_ps5'
-                        log('The PS5 read the save list%s and stopped before asking for any file (0 of %d): a GTA VI save '
-                            'is most likely still on the PS5 (CE-120064-3). Delete it on the PS5, then start Data Transfer again.'
-                            % (' and save headers' if stat_seen else '', total))
+                        log('The PS5 read the save list%s and stopped before asking for any file (0 of %d)%s'
+                            % (' and save headers' if stat_seen else '', total,
+                               ' (CE-120064-3).' if why else ': a GTA VI save is most likely still on the PS5 '
+                               '(CE-120064-3). Delete it on the PS5, then start Data Transfer again.'))
                     else:
                         hint_code = 'upload_no_files_unsupported' if unsupported else 'upload_no_files_yet'
                         log('Control session ended before the first file completed (0 of %d).' % total)
-                    stage('waiting_console', hint=hint_code)
-                unsupported = False             # it was this close's: a later attempt starts without it
+                    stage('waiting_console', hint=hint_code, stopWhy=why)
+                unsupported = no_region = False     # it was this close's: a later attempt starts without it
                 progress_at = None              # the PS5 closed: the page waits for the player, not for the PS5
         elif 'address already in use' in low or 'winerror 10048' in low:
             if bind_busy or not DT_PROMPT.sub('', low).startswith(SESSION_ENDS):
@@ -8360,6 +9244,9 @@ def job_upload(target=None, ipv4=False, global_ipv6=False, overwrite=False):
         raise Fail('cancelled', 'send-back cancelled (%d of %d files)' % (files, total))
     if denied and not files:
         # #333: the send tool was refused a port or a file before any file went: that, not the network, ended the send
+        if OLD_MAC_PORTS and denied.get('kind') != 'file':
+            log('This Mac runs macOS %s. Before 10.14, macOS lets only an administrator use ports below 1024, and the '
+                'PS5 needs 1004 to 1006 (GitHub #374).' % '.'.join(map(str, privports.mac_version() or ())))
         raise Fail('send_permission', denied_words(denied), info={'refused': denied})
     if bind_busy and not files:
         raise port_in_use_fail('%s already in use' % port_words(bind_busy), bind_busy)
@@ -8458,10 +9345,54 @@ def xbox_sync():
             'tries again.' % (getattr(e, 'code', None) or str(e) or type(e).__name__))
 
 
+# statespeed-161: an /api/state that takes STATE_SLOW seconds says which of its parts took the time, in the engine's
+# output (as the slow answers do), at most once every STATE_SLOW_EVERY seconds
+STATE_SLOW = 2.0
+STATE_SLOW_EVERY = 60.0
+_STATE_SLOW = {'said': None}
+
+
+class _Parts:
+    """How long each part of one public_state took: mark(name) ends the part that started at the last mark."""
+
+    def __init__(self):
+        self.start = self.last = time.monotonic()
+        self.took = []
+
+    def mark(self, name):
+        now = time.monotonic()
+        self.took.append((name, now - self.last))
+        self.last = now
+
+    def report(self, limit=None):
+        """The line to log when the whole took limit (STATE_SLOW) seconds or more and none was said lately, else None."""
+        total = self.last - self.start
+        if total < (STATE_SLOW if limit is None else limit):
+            return None
+        now = time.monotonic()
+        if _STATE_SLOW['said'] is not None and now - _STATE_SLOW['said'] < STATE_SLOW_EVERY:
+            return None
+        _STATE_SLOW['said'] = now
+        worst = sorted(self.took, key=lambda x: -x[1])[:4]
+        return 'slow answer: /api/state took %.1f s; the slowest parts: %s' % (
+            total, ', '.join('%s %.1f s' % (n, t) for n, t in worst))
+
+
+# statespeed-161: every other POST may change the downloads (open, delete, send, take a save out), so what /api/state
+# read from the folders is read again after it (scans_changed). These change none and come often (a preview on each
+# pick).
+SCAN_QUIET_POSTS = frozenset(('/api/preview', '/api/discover', '/api/network', '/api/drafts', '/api/slot-note',
+                              '/api/garage/buildpreset-preview', '/api/worker/test', '/api/update/check',
+                              '/api/outfit-editor/check', '/api/local-open-folder'))
+
+
 def public_state(polling=False):
+    parts = _Parts()
     reap_stale_job()
     requeue_lost_decrypts()
+    parts.mark('waiting for the stale-job checks')
     with LOCK:
+        parts.mark('waiting for LOCK')
         s = json.loads(json.dumps({k: v for k, v in STATE.items()}))
         stale = {sl['file'] for sl in STATE['slots'] if decrypt_stale(sl)}
         mono = time.monotonic()
@@ -8478,11 +9409,16 @@ def public_state(polling=False):
             except (OSError, ValueError):
                 sl['noteKey'] = None
             sl['note'] = notes.get(sl['noteKey'])
+            # #517: the draftKey the page's unsaved edits belong to, scoped to this very download or opened file, so a
+            # stale or another user's draft never comes back (scoped_draft_key); draftBase stays on this computer only
+            sl['draftKey'] = scoped_draft_key(sl)
+            sl.pop('draftBase', None)
             if sl['file'] in stale:
                 sl['decryptStale'] = True       # no progress for a long time: the page offers Try again (GitHub #279)
             for it in sl['items']:
                 it.pop('type', None)
         verify = (Path(s['session']), s['user']['id'], s['title'], s['entryId']) if s.get('session') and s.get('user') else None
+        snapshot = recovered_key = None
         if s.get('session'):
             active = Path(s['session'])
             s['draftSession'] = hashlib.sha256(str(active).encode()).hexdigest()[:24]
@@ -8493,17 +9429,16 @@ def public_state(polling=False):
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
             if not s.get('localEdit'):
-                snapshot = source_snapshot(active)
-                s['snapshot'] = {'date': snapshot.name, 'sent': (snapshot / 'uploaded').exists(),
-                                 'older': snapshot.name < max(snapshot_history(), default=snapshot.name)}
+                snapshot = source_snapshot(active)      # s['snapshot']: below, outside LOCK (statespeed-161)
                 if active.parent.name == 'recoveries':
-                    s['snapshot']['recovery'] = recovery_key(active)
+                    recovered_key = recovery_key(active)
         s.pop('session', None)
         s['removedSaves'] = removed_public(STATE.get('removedSaves'))     # 1.60.1: taken out of the send-back
         s['hasSession'] = bool(STATE['session'])
+        s['localFrom'] = STATE.get('localFrom') if STATE.get('localEdit') else None     # sendloop-162: local_from
         # 1.60.0 (nostory-160): nothing to send open (no download, or one without edits saved): the download to send
         # instead, for a player who already deleted the PS5's save
-        s['keptSend'] = None if STATE.get('localEdit') or (STATE['session'] and STATE.get('readyToUpload')) else kept_send()
+        want_kept = not (STATE.get('localEdit') or (STATE['session'] and STATE.get('readyToUpload')))   # kept_send: below
         if s['console']:
             s['console']['sameSubnet'] = same_subnet(s['console']['host'])
             rec = ipv4_remembered(STATE['console'])     # 1.57.0: this PS5 sends back over IPv4 (the automatic fallback)
@@ -8537,10 +9472,8 @@ def public_state(polling=False):
         s['rememberPairing'] = remember_pairing()
         s['canQuit'] = DESKTOP
         s['shell'] = SHELL or None
+        s['webEdit'] = WEBEDIT                           # webedit-168: the hosted upload/edit/download page (no console, network or crypto)
         s['version'] = VERSION
-        ui_missing = pagecheck.problems(UI)              # blackpage-157: the page's own files not all there
-        if ui_missing:
-            s['uiMissing'] = ui_missing                  # the update step's first start puts the old version back (bootstrap.trial)
         s['update'] = update_state()
         s['garlic'] = garlic_state()
         s['garlicHealth'] = garlic_health()
@@ -8550,22 +9483,56 @@ def public_state(polling=False):
         s['pool'] = pool_state()
         s['keyService'] = key_service_state()
         s['queueWait'] = queue_state()
+        s['awake'] = AWAKE.active()                     # awake-161: the computer is kept from sleeping for a job now
         s['saveLine'] = line_state()
         s['reachOut'] = reach_out_state()
+        s['freshRevision'] = fresh_revision_state()
+        s['oldMacPorts'] = OLD_MAC_PORTS                  # #374: macOS before 10.14, not root: the ports need admin rights
         fo = failover_state()
         if fo is not None:
             s['failover'] = fo
+    parts.mark('the state under LOCK')
+    # statespeed-161: what reads the folders runs here, outside LOCK, and reuses what it read for a few seconds
+    # (scan_cached). Every poll read every download's folder under LOCK in 1.60.x: 10 to 18 s on a slow disk.
+    if snapshot is not None:
+        s['snapshot'] = {'date': snapshot.name, 'sent': (snapshot / 'uploaded').exists(),
+                         'older': snapshot.name < max(snapshot_history(cached=True, wait=not polling), default=snapshot.name)}
+        if recovered_key:
+            s['snapshot']['recovery'] = recovered_key
+    parts.mark('the download open (snapshot_history)')
+    # 1.60.0 (nostory-160): nothing to send open (no download, or one without edits saved): the download to send instead,
+    # for a player who already deleted the PS5's save
+    s['keptSend'] = kept_send(wait=not polling) if want_kept else None
+    parts.mark('keptSend (kept_send)')
+    ui_missing = pagecheck.known(UI, say=say_log)       # blackpage-157: the page's own files not all there
+    if ui_missing:
+        s['uiMissing'] = ui_missing                     # the update step's first start puts the old version back (bootstrap.trial)
+    parts.mark('the page\'s files (pagecheck)')
     # Polls snapshot the state under LOCK; hashing must not block other requests.
     s['backupReady'] = None if s['job']['status'] == 'running' else bool(verify and backup_ready(*verify, polling=polling))
+    if verify and s['backupReady'] is False:            # 1.69.0: which file, for the Send back page's Show details
+        s['backupWhy'] = scrub(backup_problem(*verify, polling=polling))
+    parts.mark('backupReady (backup_ready)')
     # 1.57.0 (encfirst-157): what is left to do on this computer and at GarlicSaves before the delete step can show
     s['sendPrep'] = None if s['job']['status'] == 'running' else send_prep_state()
+    parts.mark('sendPrep (send_prep_state)')
     # 1.57.0: how many downloads this computer keeps (every PS5's), and where, so the page can say they are safe before a
     # PS5 is found; to this computer only, as the lists are
     here = getattr(REQUEST, 'loopback', False)
-    s['savesHere'] = len(offline_backups()) if here else None
+    s['savesHere'] = saves_here(wait=not polling) if here else None
     s['savesFolder'] = str(saves_folder()) if here else None
     s['dataFolder'] = str(DATA) if here else None       # 1.57.0: where a full drive or a refused write is (disk_full)
+    parts.mark('savesHere (offline_backups)')
+    slow = parts.report()
+    if slow:
+        print(slow, flush=True)
     return s
+
+
+def saves_here(wait=True):
+    """state.savesHere: how many downloads offline_backups() finds, kept for a few seconds (scan_cached)."""
+    consoles = DATA / 'consoles'
+    return scan_cached('savesHere', str(DATA), folder_stamp(consoles), lambda: len(offline_backups()), wait=wait)
 
 
 # GitHub #253: the page's "Waiting in the GarlicSaves queue" (state.job.queue) while a pairing, download or send-back
@@ -8813,7 +9780,8 @@ PLATFORM_TARGETS = ('xbox', 'victory', 'whiplash', 'pcport', 'ps5-file', 'ps5-co
 # save goes back as that folder with one slot changed (whiplash_backup, the universal form), or as one slot's folder.
 PLATFORM_MODES = {'xbox': ('blobs',), 'victory': ('profile', 'alone', 'folder'), 'whiplash': ('backup', 'folder'),
                   'pcport': ('backup', 'folder'), 'ps5-file': ('file',), 'ps5-container': ('container',)}
-PLATFORM_NAMES = {'ps5': 'PS5', 'xbox': 'Xbox Series', 'victory': 'VIctory', 'whiplash': 'Whiplash', 'pcport': 'PC port'}
+PLATFORM_NAMES = {'ps5': 'PS5', 'xbox': 'Xbox Series', 'victory': 'VIctory', 'whiplash': 'Whiplash', 'pcport': 'PC port',
+                  'vodka': 'VODKA'}
 PLATFORM_README = {
     'victory': '''GTA VI story save for VIctory, made by Save Garage {version}: {what}.
 
@@ -9009,7 +9977,7 @@ def platform_source(body):
         slot = info.get('slot') or (xboxsave.AUTOSAVE_SLOT if sl['inner'] == 'memory.dat' else sl['inner'])
         return {'jsav': jsav, 'slot': slot, 'title': info.get('title') or sl.get('subtitle') or '', 'container': kept.get('container'),
                 'containerSha256': kept.get('containerSha256'), 'base': kept.get('base'), 'source': info.get('source') or 'ps5',
-                'name': sl['inner']}
+                'name': sl['inner'], 'vodka': info.get('vodka')}
     if JOB['status'] == 'running':
         raise Fail('busy')
     sl = slot_by_file(body.get('file') or '') if STATE['session'] else None
@@ -9159,6 +10127,149 @@ def platform_download(eid):
     return (d / 'file').read_bytes(), info
 
 
+
+# ---------------- VODKA saves on this computer: EXPERIMENTAL, Windows and Linux (engine/vodka.py; docs/API.md) ----------
+# 1.61.0 (vodka-161, the owner, players on Discord asking for modded saves on "vodka/pc"): VODKA runs the Xbox Series
+# build on a PC and keeps its saves as plain files in VIctory's XGameSave layout, the Xbox blobs as the game wrote them
+# (docs/API.md, "VODKA saves"). Save Garage finds that folder, lists its story saves, opens one in the editor as a
+# file on this computer (source 'vodka', with its container, so it can also go to an Xbox or a PS5 through the
+# existing export), and writes an edited save (or one from a PS5 or Xbox) back into a slot as a new version, the way
+# VODKA commits one, after copying the version it replaces into the data folder's vodka/backups/. It writes only while
+# VODKA's game is closed. The /api/vodka/ endpoints answer this computer only, as /api/xbox/ does; the folder the player
+# chose is kept in vodka/folder.json. A folder is only ever one VODKA's own places give or the player chose.
+import vodka
+
+
+def vodka_dir():
+    return DATA / 'vodka'
+
+
+def vodka_chosen():
+    try:
+        got = json.loads((vodka_dir() / 'folder.json').read_text('utf-8')).get('path')
+        return got if isinstance(got, str) and got else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def vodka_roots():
+    """The data folders with VODKA's saves: [(root Path, how)], the one the player chose first."""
+    out, seen = [], set()
+    picked = vodka_chosen()
+    for path, how in ([(picked, 'chosen')] if picked else []) + vodka.candidates():
+        root = vodka.data_root(path)
+        if root is None:
+            continue
+        key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            out.append((root, how))
+    return out
+
+
+def vodka_root(path):
+    """One of vodka_roots() by its path, as the page gives it back; never any other folder."""
+    for root, _ in vodka_roots():
+        if isinstance(path, str) and os.path.normcase(str(root)) == os.path.normcase(path):
+            return root
+    raise Fail('vodka_no_folder')
+
+
+def vodka_status():
+    system = vodka.system_name()
+    folders = []
+    for root, how in vodka_roots():
+        try:
+            listing = vodka.list_saves(root)
+        except OSError as e:
+            listing = {'saves': [], 'other': 0, 'legacy': [], 'damaged': [], 'error': type(e).__name__}
+        folders.append(dict(listing, path=str(root), how=how))
+    return {'supported': system in ('windows', 'linux'), 'system': system, 'experimental': True, 'tested': False,
+            'keys': xbox_keys() is not None, 'running': vodka.running() if system in ('windows', 'linux') else None,
+            'chosen': vodka_chosen(), 'folders': folders}
+
+
+def vodka_choose(body):
+    """Keep the folder the player chose (it must hold VODKA's 7952987A/saves), or forget it."""
+    if body.get('forget') is True:
+        (vodka_dir() / 'folder.json').unlink(missing_ok=True)
+        return vodka_status()
+    path = body.get('path')
+    if not isinstance(path, str) or not path.strip() or len(path) > 1024 or '\0' in path:
+        raise Fail('vodka_not_a_folder')
+    root = vodka.data_root(path.strip().strip('"'))
+    if root is None:
+        raise Fail('vodka_not_a_folder', 'no 7952987A\\saves folder there')
+    vodka_dir().mkdir(parents=True, exist_ok=True)
+    (vodka_dir() / 'folder.json').write_text(json.dumps({'path': str(root)}), 'utf-8')
+    return vodka_status()
+
+
+def vodka_open(body):
+    """Open one of VODKA's story saves in the editor, as a file on this computer with its container (source 'vodka')."""
+    if JOB['status'] == 'running' or STATE.get('localEdit'):
+        raise Fail('busy')
+    root = vodka_root(body.get('root'))
+    rel, slot = body.get('provider'), body.get('slot')
+    if not isinstance(rel, str) or not isinstance(slot, str):
+        raise Fail('bad_request')
+    keys = xbox_keys()
+    if keys is None:
+        raise Fail('xbox_keys_missing')
+    try:
+        asav, h, v = vodka.read_slot(root, rel, slot)
+        jsav, _ = xboxsave.decode(asav, keys)
+    except vodka.VodkaError as e:
+        if e.code in ('vodka_no_save', 'vodka_legacy') or not platforms.STORY_RE.fullmatch(slot):
+            raise                               # not there, or not a story slot the page could have listed
+        raise vodka.unreadable(e, root, rel, slot, vodka_dir() / 'backups') from e
+    except (xboxsave.XboxSaveError, OSError) as e:
+        # vodkawrite-162: a save of VODKA's that doesn't read says what is wrong with it, its version folder and the copy
+        # Save Garage kept (vodka_unreadable), never only a code such as bad_slot
+        raise vodka.unreadable(e, root, rel, slot, vodka_dir() / 'backups') from e
+    got = {'platform': 'vodka', 'platforms': ['vodka'], 'kind': 'vodka', 'slot': slot, 'name': xboxsave.name_for(slot),
+           'title': h.title, 'container': asav}
+    public = platform_public(got, {'fileName': v['dir'].parent.name + '/' + v['dir'].name})
+    public['vodka'] = {'root': str(root), 'provider': rel, 'slot': slot, 'version': v['number']}
+    open_decrypted(xboxsave.name_for(slot), jsav, h.title, {'info': public, 'container': asav, 'base': None})
+
+
+def vodka_write(body):
+    """Put the save open on its own, or a save of the PS5 download (body['file']), into a VODKA slot (docs/API.md)."""
+    src = platform_source(body)
+    root = vodka_root(body.get('root'))
+    dest = body.get('slot') or src['slot']
+    if not isinstance(dest, str) or not platforms.STORY_RE.fullmatch(dest):
+        raise Fail('platform_bad_slot')
+    keys = xbox_keys()
+    if keys is None:
+        raise Fail('xbox_keys_missing')
+    came = src.get('vodka') if isinstance(src.get('vodka'), dict) else {}
+    if not body.get('provider') and isinstance(came.get('root'), str) and \
+            os.path.normcase(came['root']) == os.path.normcase(str(root)):
+        body = dict(body, provider=came.get('provider'))   # review161c: back into the config folder it came from
+    rel = body.get('provider') or vodka.default_provider(root, dest)
+    if not isinstance(rel, str) or not rel:
+        raise Fail('vodka_no_saves_yet')
+    vodka.provider_at(root, rel)
+    template = None
+    try:
+        template = vodka.read_slot(root, rel, dest)[0]
+    except (vodka.VodkaError, xboxsave.XboxSaveError, OSError):
+        template = None                       # a slot VODKA doesn't have yet, or one that doesn't read: a header made new
+    jsav, container = src['jsav'], src.get('container')
+    unchanged = container is not None and src.get('containerSha256') == hashlib.sha256(jsav).hexdigest()
+    asav = platforms.make_asav(jsav, keys, dest, xboxsave.XBOX, container=container, original=jsav if unchanged else None,
+                               template=template, title=src['title'],
+                               percent=platform_percent(jsav) if container is None and template is None else None)
+    same = unchanged and dest == src['slot']
+    if not same:              # an edited (or moved) save dated now, so VODKA's game lists it as the newest (platforms.newest)
+        asav = platforms.newest(asav, jsav, keys)
+    if xboxsave.decode(asav, keys)[0] != bytes(jsav):
+        raise Fail('xbox_verify_failed')
+    out = vodka.write_slot(root, rel, dest, asav, vodka_dir() / 'backups')
+    return dict(out, root=str(root), source=src['source'], unchanged=same, dated=not same, experimental=True, tested=False)
+
 # ---------------- Encrypted PS5 saves: a jailbroken PS5, or one that can't use Data Transfer. EXPERIMENTAL --------------
 # (docs/API.md, "Encrypted PS5 saves"; engine/encsave.py). The player copies an encrypted save image off the PS5 over FTP
 # (sdimg_SAVEDATASARC0001, sdimg_sce_sdmemory, or a zip of the title folder) and chooses it here. A job decrypts it with
@@ -9170,6 +10281,7 @@ def platform_download(eid):
 # the same size the player copies back over the original, with the game closed. Nothing is sent to the PS5.
 # The /api/local-enc/ endpoints answer this computer only, as every /api/local- endpoint does (H._local_only).
 import encsave
+encsave.fresh_revision_setting = lambda: CFG.get(FRESH_REVISION_SETTING) is True
 
 ENC_DIR = 'encrypted'                        # in a decrypted-edits session: what the export needs
 ENC_TRANSIENT = ('work', 'export')           # not carried over when the save is opened again
@@ -9493,7 +10605,18 @@ class H(BaseHTTPRequestHandler):
             raise Fail('xbox_bad_upload', 'the upload ended early')
         return data
 
+    def _no_form(self):
+        """Refuses a JSON request whose Content-Type is one an HTML form can send (FORM_TYPES). A form needs no script,
+        so markup that got into the page (text from someone else's file) could post one with the page's own session, and
+        a text/plain form can spell JSON. No Content-Type at all is taken as before: a form always sends one. So is a
+        request with the session token in the X-SaveGarage-Token header (_local_only has checked it): a form can't set
+        a header, so that is a desktop app's own call, whichever version of the app it is."""
+        ctype = (self.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+        if ctype in FORM_TYPES and not (TOKEN and self.headers.get('X-SaveGarage-Token')):
+            raise Fail('bad_request', 'Content-Type %s: a JSON request is sent as application/json' % ctype)
+
     def _json_body(self, n):
+        self._no_form()
         if not 0 < n <= 65536:
             raise Fail('bad_request')
         body = json.loads(self.rfile.read(n) or b'{}')
@@ -9548,12 +10671,22 @@ class H(BaseHTTPRequestHandler):
                 data, info = platform_download((q.get('id') or [''])[0])
                 return self._send(200, raw=data, ctype='application/zip' if info['name'].endswith('.zip') else 'application/octet-stream',
                                   headers={'Content-Disposition': content_disposition(info['name'])})
+            if method == 'GET' and path == '/api/vodka/status':          # VODKA's saves on this computer (vodka.py)
+                return self._send(200, vodka_status())
+            if method == 'POST' and path == '/api/vodka/folder':         # the folder the player chose, or forget it
+                return self._send(200, vodka_choose(self._json_body(n)))
+            if method == 'POST' and path == '/api/vodka/open':           # one of VODKA's saves, in the editor
+                vodka_open(self._json_body(n))
+                return self._send(200, public_state())
+            if method == 'POST' and path == '/api/vodka/write':          # a save into a VODKA slot, as a new version
+                return self._send(200, vodka_write(self._json_body(n)))
             if method == 'POST' and path == '/api/xbox/keys':
                 if self.headers.get_content_type() == 'application/octet-stream':
                     if n > xboxsave.MAX_KEY_FILE:         # far bigger than the key file: say it's the wrong file, not "too big"
                         raise Fail('xbox_keys_unknown', 'file too big for the key file')
                     xbox_install_keys(self._octets(n, limit=xboxsave.MAX_KEY_FILE))
                 else:
+                    self._no_form()
                     body = json.loads(self.rfile.read(n) or b'{}') if 0 < n <= 4096 else {}
                     if not isinstance(body, dict):
                         raise Fail('bad_request')
@@ -9566,7 +10699,10 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, xbox_status())
             return self._send(404, {'error': 'not_found'})
         except xboxsave.XboxSaveError as e:
-            return self._send(409, {'error': e.code, 'detail': e.detail})
+            body = {'error': e.code, 'detail': e.detail}
+            if getattr(e, 'info', None):        # vodkawrite-162: the VODKA folder refused, the version that doesn't read
+                body['vodka'] = e.info
+            return self._send(409, body)
         except Fail as e:
             return self._send_fail(e)
         except (KeyError, ValueError) as e:
@@ -9640,6 +10776,24 @@ class H(BaseHTTPRequestHandler):
         if o and not same_origin(o, self._port()):
             return False
         return not (token and TOKEN) or self._has_token()      # no desktop token set: nothing more to check
+
+    def _models_cache_base(self):
+        """GitHub #606: this server's address for the models kept on this computer, by the host the page was opened at
+        (_local_only has checked it is one of OK_HOSTS)."""
+        host = (self.headers.get('Host') or '').split(':')[0]
+        return 'http://%s:%d%s' % (host, self._port(), assetcache.PREFIX) if host in OK_HOSTS else None
+
+    def _models_cache(self, rel):
+        """GET /assets3d-local/<file> (GitHub #606): a models file from the cache, or fetched into it from
+        savegarage.dev under the current grant. Nothing without the cache on and a valid grant."""
+        grant = ASSET_GRANTS.get() if assetcache.enabled(CFG) and models3d.needs_grant(CFG) else None
+        g = grant.get('grant') if isinstance(grant, dict) else None
+        if not isinstance(g, str) or not models3d.GRANT_RE.match(g):
+            return self._send(404, {'error': 'not_found'})
+        got = assetcache.get(DATA / 'assets3d-cache', rel, '%sg/%s/' % (models3d.DEFAULT_ASSETS, g))
+        if not got:
+            return self._send(404, {'error': 'not_found'})
+        return self._send(200, raw=got[0], ctype=got[1], headers={'Cache-Control': 'private, max-age=86400'})
 
     def _port(self):
         """The port this server listens on (PORT, or the one a test server was given)."""
@@ -9720,7 +10874,20 @@ class H(BaseHTTPRequestHandler):
             if TOKEN and not path.startswith('/api/') and self._local_only(token=False):
                 return self._send(403, raw=CLOSED_PAGE, ctype='text/html; charset=utf-8')
             return self._send(403, {'error': 'forbidden'})
-        if path.startswith(('/api/xbox/', '/api/platform/')):
+        if WEBEDIT and path == '/api/webedit/download':      # webedit-168: the edited decrypted save goes back out
+            with LOCK:
+                if not STATE.get('localEdit') or not STATE.get('slots'):
+                    return self._send(404, {'error': 'no_session'})
+                slot = STATE['slots'][0]
+            try:
+                data = local_result(slot).read_bytes()
+            except OSError:
+                return self._send(404, {'error': 'no_session'})
+            return self._send(200, raw=data, ctype='application/octet-stream',
+                              headers={'Content-Disposition': content_disposition(slot['inner']), 'X-Content-Type-Options': 'nosniff'})
+        if WEBEDIT and webedit_refused(path):               # webedit-168b: allowlist (deny-first) of the edit and read endpoints
+            return self._send(403, {'error': 'web_edit_disabled'})
+        if path.startswith(('/api/xbox/', '/api/platform/', '/api/vodka/')):
             return self._xbox('GET', url)
         if path.startswith('/api/local-enc/'):
             return self._enc('GET', url)
@@ -9741,6 +10908,8 @@ class H(BaseHTTPRequestHandler):
                 keys = {name: download_note_key(session, name, owner) for name in saves}
                 return self._send(200, {'slots': {name: s['title'] for name, s in saves.items()},
                                         'savedAt': {name: s['savedAt'] for name, s in saves.items()},
+                                        # retrydec-161: its story saves not decrypted yet, {name: when the PS5 wrote it}
+                                        'waiting': kept_waiting(query['backup'][0], session),
                                         # 1.58.0 (#306): each save's own name and note, kept on this computer only
                                         'notes': {name: dict(notes.get(k) or {}, key=k) for name, k in keys.items() if k}})
             return self._send(200, dict(downloads_listing(), folder=str(saves_folder())))
@@ -9889,6 +11058,15 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, trophydata.read(slot_bytes(slot)))
             except Exception as e:
                 return self._send(500, {'error': 'internal', 'detail': self._why(e)})
+        if path == '/api/missions':                   # the Missions tab: the story's missions and which are done (read only)
+            slot = slot_by_file((parse_qs(url.query).get('file') or [''])[0]) if STATE['session'] else None
+            if not slot:
+                return self._send(404, {'error': 'no_slot'})
+            try:
+                import missions
+                return self._send(200, missions.read(slot_bytes(slot)))
+            except Exception as e:
+                return self._send(500, {'error': 'internal', 'detail': self._why(e)})
         if path == '/api/items/catalog':               # every item the Wardrobe and gear section can add (static)
             try:
                 return self._send(200, raw=item_catalog())
@@ -9907,7 +11085,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(500, {'error': 'internal', 'detail': self._why(e)})
         if path == '/api/models3d':                    # 3D: where the Save Garage 3D models are, under the grant (1.57.0)
             grant = ASSET_GRANTS.get(force=parse_qs(url.query).get('renew') == ['1']) if models3d.needs_grant(CFG) else None
-            out = models3d.index(CFG, grant)
+            out = models3d.index(CFG, grant, self._models_cache_base() if assetcache.enabled(CFG) else None)
             if MAP_ART_DIR:                            # dev only: the map art served from this computer (see MAP_ART_DIR)
                 out = dict(out, mapArt='/mapart/')
             return self._send(200, out)
@@ -9940,7 +11118,20 @@ class H(BaseHTTPRequestHandler):
         if path == '/api/charlooks/presets':          # Character looks of the game's other people (charlooks.generated, 1.58.0): no save read
             try:
                 import charlooks
-                return self._send(200, charlooks.generated())
+                # 1.65.0 (kerosene-165): list this session's pasted custom looks too ("Add a character (Kerosene)")
+                with charlooks.session_scope(charlooks_customs()):
+                    return self._send(200, charlooks.generated())
+            except Exception as e:
+                return self._send(500, {'error': 'internal', 'detail': self._why(e)})
+        if path == '/api/charlooks/hash':             # 1.62.0 (anyhash-162): what a typed custom hash is (charlookshash.check): no save read
+            q = parse_qs(url.query)
+            try:
+                import charlookshash
+                import featurelib as _fl
+                one = lambda k: (q.get(k) or [''])[0][:120]          # noqa: E731
+                return self._send(200, charlookshash.check(one('who'), one('part'), one('hash'), one('slot') or None))
+            except _fl.FeatureError as e:
+                return self._send(200, {'refused': str(e)})
             except Exception as e:
                 return self._send(500, {'error': 'internal', 'detail': self._why(e)})
         if path == '/api/modded-looks':               # Saved outfits' Tryhard and modded looks (moddedlooks.py): no save read
@@ -10050,6 +11241,14 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 code = str(e) if type(e).__name__ == 'FeatureError' else 'internal'
                 return self._send(400 if code != 'internal' else 500, {'error': code, 'detail': self._why(e) if code == 'internal' else scrub(repr(e))[:300]})
+        if path == '/api/garage/build':                # the parts an added car's record has (static data; garage.py added_build)
+            try:
+                import garage
+                q = parse_qs(url.query)
+                return self._send(200, garage.added_build((q.get('model') or [''])[0], (q.get('police') or [''])[0] == '1', (q.get('variant') or [None])[0]))
+            except Exception as e:
+                code = str(e) if type(e).__name__ == 'FeatureError' else 'internal'
+                return self._send(400 if code != 'internal' else 500, {'error': code, 'detail': self._why(e) if code == 'internal' else scrub(repr(e))[:300]})
         if path == '/api/wardrobe-check':              # an earlier clothing edit missing from this download (wardrobecheck.py)
             try:
                 return self._send(200, wardrobe_check())
@@ -10090,6 +11289,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, raw=slot_stats(slot))
             except Exception as e:
                 return self._send(500, {'error': 'internal', 'detail': self._why(e)})
+        if path.startswith(assetcache.PREFIX):          # GitHub #606: the 3D models kept on this computer, under the grant
+            return self._models_cache(unquote(path[len(assetcache.PREFIX):]))
         if MAP_ART_DIR and path.startswith('/mapart/'):   # dev only (MAP_ART_DIR): a staged map art folder, read only
             f = (MAP_ART_DIR / path[len('/mapart/'):]).resolve()
             if MAP_ART_DIR not in f.parents or not f.is_file() or f.suffix.lower() not in MAP_ART_TYPES:
@@ -10128,14 +11329,22 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._answered = False
+        quiet = urlsplit(self.path).path in SCAN_QUIET_POSTS
+        if not quiet:
+            scans_changed()
         try:
             self._do_post()
         except Exception as e:
             self._unexpected(e)
+        finally:
+            if not quiet:
+                scans_changed()                 # what it changed is read again, not what a poll read meanwhile
 
     def _do_post(self):
         if not self._local_only():
             return self._send(403, {'error': 'forbidden'})
+        if WEBEDIT and webedit_refused(urlsplit(self.path).path):      # webedit-168b: allowlist (deny-first), no console/network/crypto/host/filesystem
+            return self._send(403, {'error': 'web_edit_disabled'})
         try:
             n = int(self.headers.get('Content-Length') or 0)
             if not 0 <= n <= MAX_BODY:          # secapp-160: a negative length read until the connection closed
@@ -10151,7 +11360,7 @@ class H(BaseHTTPRequestHandler):
                 if not re.fullmatch(r'[a-z]{2,12}', action):
                     raise Fail('bad_request')
                 return self._send(200, xbox_cloud().dispatch(action, self._json_body(n)))
-            if urlsplit(self.path).path.startswith(('/api/xbox/', '/api/platform/')):
+            if urlsplit(self.path).path.startswith(('/api/xbox/', '/api/platform/', '/api/vodka/')):
                 return self._xbox('POST', urlsplit(self.path), n)
             if urlsplit(self.path).path.startswith('/api/local-enc/'):
                 return self._enc('POST', urlsplit(self.path), n)
@@ -10211,6 +11420,7 @@ class H(BaseHTTPRequestHandler):
                 raise Fail('draft_too_big')
             if n > MAX_JSON_BODY:
                 raise Fail('bad_request', 'Content-Length %d' % n)
+            self._no_form()                     # every route from here on takes JSON, or no body at all
             body = json.loads(self.rfile.read(n) or b'{}') if n else {}
             path = self.path.split('?')[0]
             if path in ('/api/mymods/hq/ls', '/api/mymods/hq/import'):   # EXPCODES' FORK: Import 3D models (mmhq.py): one step of its folder picker; bring a folder into ui/mm-hq
@@ -10219,7 +11429,7 @@ class H(BaseHTTPRequestHandler):
                     raise Fail('forbidden')
                 folder = body.get('path') if isinstance(body, dict) else ''
                 try:
-                    return self._send(200, mmhq.ls(str(folder or '')) if path.endswith('/ls') else mmhq.start(folder, UI))
+                    return self._send(200, mmhq.ls(str(folder or '')) if path.endswith('/ls') else mmhq.start(folder, UI, DATA))
                 except mmhq.ImportError_ as e:
                     raise Fail(str(e))
             if path == '/api/drafts':                  # one save's unsaved edits kept ({key, draft}), or dropped (draft null)
@@ -10257,7 +11467,8 @@ class H(BaseHTTPRequestHandler):
                     data = source.read(MAX_RECOVERY + 1)
                 title = saves[name]['title']
                 open_decrypted(name, data, title, platform_from_backup(session / 'dec' / folder, name, data, title),
-                               saved_at=saves[name]['savedAt'], note_key=download_note_key(session, name))
+                               saved_at=saves[name]['savedAt'], note_key=download_note_key(session, name),
+                               from_download=backup)
                 return self._send(200, public_state())
             if path == '/api/local-reopen':
                 entry = next((e for e in local_edit_files() if e['id'] == body.get('id')), None)
@@ -10270,8 +11481,11 @@ class H(BaseHTTPRequestHandler):
                 enc = DATA / 'decrypted-edits' / entry['id'] / ENC_DIR       # opened from an encrypted image: still exportable
                 open_decrypted(entry['name'], saved.read_bytes(), (kept or {}).get('info', {}).get('title') or enc_title(enc) or '',
                                kept, saved_at=entry['savedAt'], encrypted=enc if entry['encrypted'] else None,
-                               note_key=file_note_key(DATA / 'decrypted-edits' / entry['id'], entry['name']))
+                               note_key=file_note_key(DATA / 'decrypted-edits' / entry['id'], entry['name']),
+                               from_download=read_from_download(DATA / 'decrypted-edits' / entry['id']))
                 return self._send(200, public_state())
+            if path == '/api/stash-edits':             # keepedits: this download's edits kept in a copy, before its originals go back
+                return self._send(200, stash_edits())
             if path == '/api/open-history':
                 name = body.get('session')
                 with LOCK:
@@ -10315,8 +11529,9 @@ class H(BaseHTTPRequestHandler):
                 xbox_multi = STATE.get('xboxCloudSession') and path in ('/api/patch-many', '/api/copy-edits')
                 if path not in ('/api/patch', '/api/preview', '/api/stunt-edits', '/api/cancel', '/api/quit', '/api/network',
                                 '/api/restore', '/api/update/check', '/api/update/settings', '/api/update/restart', '/api/update/install',
-                                '/api/outfit-editor/check', '/api/outfit-editor/import', '/api/garage/share',
-                                '/api/garage/import', '/api/garage/remove-preview', '/api/garage/buildpresets',
+                                '/api/outfit-editor/check', '/api/outfit-editor/import', '/api/garage/share', '/api/charlooks/check',
+                                '/api/charlooks/custom',   # 1.65.0 (kerosene-165): session store only, nothing written to the save
+                                '/api/garage/import', '/api/garage/remove-preview', '/api/garage/recover-preview', '/api/garage/buildpresets',
                                 '/api/garage/buildpreset-preview') and not xbox_multi:
                     raise Fail('selection_changed')
                 if (xbox_multi or path in ('/api/patch', '/api/restore')) and body.get('selectionId') != STATE['selectionId']:
@@ -10376,7 +11591,7 @@ class H(BaseHTTPRequestHandler):
                 if JOB['status'] == 'running' and JOB['stage'] in ('console_connected', 'transferring', 'waiting_receipts'):
                     raise Fail('busy')
                 self._send(200, {'ok': True})
-                threading.Thread(target=lambda: (time.sleep(0.3), kill_proc(), cleanup_session_pairings(), os._exit(0)), daemon=True).start()
+                threading.Thread(target=lambda: (time.sleep(0.3), kill_proc(), cleanup_session_pairings(), awake_off(), os._exit(0)), daemon=True).start()
                 return
             if path == '/api/pair/settings':           # {"remember": false} keeps pairings for this session only
                 set_remember_pairing(body.get('remember'))
@@ -10385,6 +11600,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, set_queue_wait(body))
             if path == '/api/reachout/settings':       # GitHub #333, Windows: {"on": true | false} (off by default)
                 return self._send(200, set_reach_out(body))
+            if path == '/api/freshrevision/settings':  # GitHub #319, Experimental: {"on": true | false} (off by default)
+                return self._send(200, set_fresh_revision(body))
             if path == '/api/line/settings':           # the Save Garage line: {"on": true | false} (off by default)
                 return self._send(200, set_line(body))
             if path == '/api/line/skip':               # "Don't wait": leave the line, something else does the job
@@ -10464,6 +11681,15 @@ class H(BaseHTTPRequestHandler):
             if path == '/api/signout':                 # forget the GarlicSaves sign-in on this computer (this computer only)
                 sign_out()
                 return self._send(200, garlic_state())
+            if path == '/api/retry-decrypt' and isinstance(body, dict) and 'backup' in body:
+                # retrydec-161 (GitHub #411): a download Open a save on this computer lists, decrypted there with no PS5
+                # chosen (job_retry_decrypt); the same sign-in as the Download step's Retry decrypting
+                if not G.key and not own_alone():
+                    raise Fail('not_signed_in')
+                backup, name = body.get('backup'), body.get('name')
+                kept_decrypt_target(backup, name)       # what can't be decrypted is refused here, not as a failed job
+                return self._send(200, {'job': start_job('redecrypt', lambda: job_retry_decrypt(backup, name),
+                                                         target={'backup': backup, 'save': name})})
             if not STATE.get('localEdit') and not STATE['console']:
                 raise Fail('no_console')
             if path == '/api/pair/forget':
@@ -10521,6 +11747,16 @@ class H(BaseHTTPRequestHandler):
                         not all(isinstance(x, str) and len(x) <= 10 for x in pids):
                     raise Fail('bad_request')
                 return self._send(200, garage.unown_preview(slot_bytes(slot), pids))
+            if path == '/api/garage/recover-preview':  # RECOVERY (garage.py, #544): undo an out-of-order safehouse give, nothing written
+                import garage
+                slot = slot_by_file(body.get('file') or '') if STATE['session'] else None
+                if not slot:
+                    raise Fail('bad_slot')
+                pids = body.get('properties')
+                if not isinstance(pids, list) or not 1 <= len(pids) <= len(garage.PROPERTIES) or \
+                        not all(isinstance(x, str) and len(x) <= 10 for x in pids):
+                    raise Fail('bad_request')
+                return self._send(200, garage.recover_preview(slot_bytes(slot), pids))
             if path in ('/api/garage/buildpresets', '/api/garage/buildpreset-preview'):   # BUILD PRESETS (buildpreset.py, 1.60.0)
                 return self._send(200, build_presets_post(path, body))
             if path in ('/api/garage/share', '/api/garage/import'):   # vehicle share codes and files (vehicleshare.py): nothing written
@@ -10531,7 +11767,7 @@ class H(BaseHTTPRequestHandler):
                     raise Fail('bad_slot')
                 b = slot_bytes(slot)
                 try:
-                    if path == '/api/garage/share':        # parked cars of this save -> their codes (and a file for several)
+                    if path == '/api/garage/share':        # eligible cars of this save -> their codes (and a file for several)
                         keys = body.get('keys') if 'keys' in body else [body.get('key')]
                         if not isinstance(keys, list) or not 1 <= len(keys) <= vehicleshare.MAX_CARS:
                             raise _fl.FeatureError('bad_request')
@@ -10541,7 +11777,8 @@ class H(BaseHTTPRequestHandler):
                             raise _fl.FeatureError('bad_request')
                         got = vehicleshare.share(b, keys, edits or None)
                         cars = got['cars']
-                        out = {'cars': cars, 'edits': got['edits'], 'experimental': True, 'tested': vehicleshare.TESTED,
+                        out = {'cars': cars, 'edits': got['edits'], 'experimental': True,
+                               'tested': vehicleshare.TESTED and all(c['spot'] is not None for c in cars),
                                'file': vehicleshare.build_file([dict(c['car'], label=c['label']) for c in cars]),
                                'fileExt': vehicleshare.FILE_EXT}
                         return self._send(200, out)
@@ -10559,6 +11796,41 @@ class H(BaseHTTPRequestHandler):
                                                      for c in cars], 'experimental': True, 'tested': vehicleshare.TESTED})
                 except _fl.FeatureError as e:
                     return self._send(200, {'refused': str(e), 'detail': getattr(e, 'detail', None)})
+            if path == '/api/charlooks/check':          # 1.61.0 (lookback): can the kept own look go back? Nothing written
+                import charlooks
+                import featurelib as _fl
+                slot = slot_by_file(body.get('file') or '') if STATE['session'] else None
+                if not slot:
+                    raise Fail('bad_slot')
+                try:
+                    return self._send(200, charlooks.restore_check(slot_bytes(slot), body.get('who'), body.get('restore')))
+                except _fl.FeatureError as e:
+                    return self._send(200, {'refused': str(e)})
+            if path == '/api/charlooks/custom':         # 1.65.0 (kerosene-165): "Add a character (Kerosene)" (charlooksadd.py): no save read
+                import charlooksadd
+                import featurelib as _fl
+                store, kept = _charlooks_custom_store(), charlooksadd.Kept(DATA)
+                if body.get('clear') is True:           # drop every added look
+                    store.clear()
+                    kept.save(store)
+                    return self._send(200, {'ok': True, 'looks': _charlooks_custom_list(store)})
+                rm = body.get('remove')                 # drop one by its id
+                if isinstance(rm, str):
+                    for k in [k for k in store if k.split(':', 1)[1] == rm]:
+                        store.pop(k, None)
+                    kept.save(store)
+                    return self._send(200, {'ok': True, 'looks': _charlooks_custom_list(store)})
+                who = body.get('who')
+                dump = body.get('dump') if isinstance(body.get('dump'), str) else body.get('text')
+                try:
+                    built = charlooksadd.add(store, who, dump, body.get('name'))
+                except _fl.FeatureError as e:
+                    return self._send(200, {'refused': str(e), 'detail': getattr(e, 'detail', None)})
+                saved = kept.save(store)
+                added = [{'look': _charlooks_custom_entry(x['preset']), 'dropped': x['dropped'],
+                          'model': charlooksadd.resolve_model(x['preset'].get('model'))} for x in built]
+                return self._send(200, {'ok': True, 'kept': saved, 'added': added, 'look': added[0]['look'], 'dropped': added[0]['dropped'],
+                                        'model': added[0]['model'], 'looks': _charlooks_custom_list(store)})
             if path in ('/api/outfit-editor/check', '/api/outfit-editor/import'):   # nothing written
                 import outfiteditor
                 import featurelib as _fl
@@ -10578,13 +11850,23 @@ class H(BaseHTTPRequestHandler):
                 if not slot:
                     raise Fail('bad_slot')
                 b = slot_bytes(slot)
+                # 1.64.0 (noshow-164, GitHub #297): the save's platform, set here from the session (not the client), so
+                # the preview refuses a noshow='xbox' piece on Xbox and lets it through the experimental switch on PS5,
+                # exactly as the real write (patch_edits) does.
+                raw = body.get('edit') or {}
+                xbox = not is_ps5_session()
+                # 1.64.0 (slotclash-164): the client's top-level 'allowSlotClash' must ride through to the preview too,
+                # exactly as the real write (patch_edits) carries it, or oeGate's pre-save check keeps refusing a
+                # slot-clash outfit the write would allow. Passed through unchanged so _norm validates it (bad_request).
+                clash = {'allowSlotClash': raw['allowSlotClash']} if 'allowSlotClash' in raw else {}
+                edit = {**{w: v for w, v in raw.items() if w in outfiteditor.WHO}, 'xbox': xbox, **clash}
                 try:
-                    pieces = outfiteditor.check_pieces(b, body.get('edit'))
+                    pieces = outfiteditor.check_pieces(b, edit)
                 except _fl.FeatureError:
                     pieces = None
                 try:
-                    problems = outfiteditor.check(b, body.get('edit'))
-                    _, plog = outfiteditor.apply(b, {w: {**v, 'acknowledgeUnverified': True} for w, v in (body.get('edit') or {}).items()})
+                    problems = outfiteditor.check(b, edit)
+                    _, plog = outfiteditor.apply(b, {**{w: {**v, 'acknowledgeUnverified': True} for w, v in raw.items() if w in outfiteditor.WHO}, 'xbox': xbox, **clash})
                     return self._send(200, {'problems': problems, 'preview': plog, 'pieces': pieces})
                 except _fl.FeatureError as e:
                     return self._send(200, {'refused': str(e), 'detail': getattr(e, 'detail', None), 'field': getattr(e, 'field', None),
@@ -10754,13 +12036,59 @@ class watch_slow:
         return False
 
 
-def already_running():
+def already_running(wait=2, port=None):
+    """Whether a Save Garage answers on `port` (PORT when None) within `wait` seconds."""
     import urllib.request
     try:
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        req = urllib.request.Request('http://127.0.0.1:%d/api/state' % PORT, headers={'X-SaveGarage-Token': TOKEN} if TOKEN else {})
-        with op.open(req, timeout=2) as r:
+        req = urllib.request.Request('http://127.0.0.1:%d/api/state' % (port or PORT), headers={'X-SaveGarage-Token': TOKEN} if TOKEN else {})
+        with op.open(req, timeout=wait) as r:
             return 'titles' in json.loads(r.read().decode('utf-8'))
+    except Exception:
+        return False
+
+
+SLOW_COPY = 15      # seconds a Save Garage that already has the port gets to answer before this start stops waiting for it
+
+
+def spare_copy():
+    """The port of a Save Garage that an earlier start put on a spare port (spare_port) and that answers, or None. Without
+    this every further start while PORT is stuck ran one more engine on the same data folder."""
+    for port in range(PORT + 1, PORT + 17):
+        if not bootstrap.port_free('127.0.0.1', port) and already_running(port=port):
+            return port
+    return None
+
+
+def spare_port():
+    """hungcopy-169: another port for this start when PORT is taken and what has it doesn't answer: a Save Garage that
+    hangs, or another program. Windows lets a second server listen on a taken port (HTTPServer sets SO_REUSEADDR), so
+    until 1.68.0 every new start there shared the port with the copy that hung, the browser kept reaching that one and
+    the page stayed black however often Save Garage was started again (Discord, 23 Dec 2026, "8 hours loading"). None
+    when nothing near PORT is free."""
+    for port in range(PORT + 1, PORT + 17):
+        if bootstrap.port_free('127.0.0.1', port):
+            return port
+    return None
+
+
+def keep_console_live():
+    """hungcopy-169: the Windows zip runs in a console window, where a click starts selecting text (Quick Edit) and
+    Windows then stops the program at its next line of output, until a key is pressed: the page loads forever. Turns
+    Quick Edit off for this window. The window's menu (Edit, Mark) still copies text. Whether it was changed."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        k.GetStdHandle.argtypes, k.GetStdHandle.restype = [wintypes.DWORD], wintypes.HANDLE
+        k.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        h, mode = k.GetStdHandle(0xFFFFFFF6), wintypes.DWORD()              # STD_INPUT_HANDLE (-10)
+        if not h or not k.GetConsoleMode(h, ctypes.byref(mode)) or not mode.value & 0x40:
+            return False                                                    # no console, or Quick Edit is off already
+        return bool(k.SetConsoleMode(h, mode.value & ~0x40 | 0x80))         # ENABLE_QUICK_EDIT_MODE, ENABLE_EXTENDED_FLAGS
     except Exception:
         return False
 
@@ -10777,6 +12105,7 @@ def lifeline_watch():
         pass
     kill_proc()
     cleanup_session_pairings()
+    awake_off()
     os._exit(0)
 
 
@@ -10785,7 +12114,7 @@ def idle_watch():
     while True:
         time.sleep(30)
         if JOB['status'] != 'running' and time.time() - LAST_SEEN['t'] > 600:
-            kill_proc(); cleanup_session_pairings(); os._exit(0)
+            kill_proc(); cleanup_session_pairings(); awake_off(); os._exit(0)
 
 
 def open_browser(url):
@@ -10795,6 +12124,14 @@ def open_browser(url):
     .../SaveGarage/_internal/libssl.so.3: version `OPENSSL_3.2.0' not found"). The opener gets the library path the
     app was started with (PyInstaller keeps it in LD_LIBRARY_PATH_ORIG), or none."""
     import webbrowser
+    owner = privports.sudo_owner() if MAC else None
+    if owner:                                   # started with sudo (#374): the page opens in the user's browser, not root's
+        try:
+            if subprocess.run(['/usr/bin/sudo', '-n', '-u', '#%d' % owner[0], '/usr/bin/open', url], timeout=20,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
     if not (sys.platform.startswith('linux') and getattr(sys, 'frozen', False)):
         return webbrowser.open(url)
     with BROWSER_ENV:
@@ -10825,13 +12162,44 @@ def say_log(msg):
 
 
 def main():
+    global PORT
+    keep_console_live()
     url = 'http://%s:%d' % (BIND if BIND not in ('', '0.0.0.0') else '127.0.0.1', PORT)
     open_ui = (DESKTOP or '--open' in sys.argv) and not os.environ.get('SAVEGARAGE_NO_BROWSER')
     if already_running():                       # already running: just open the page again
         if open_ui:
             open_browser(url)
         return
-    DATA.mkdir(parents=True, exist_ok=True)
+    # hungcopy-169: only where this start opens the page itself and nobody chose the port (not the desktop apps, which
+    # pick their own, and not Restart now, whose page waits at the old address)
+    if open_ui and not TOKEN and BIND == '127.0.0.1' and not os.environ.get('SAVEGARAGE_PORT') \
+            and not bootstrap.port_free('127.0.0.1', PORT):
+        if already_running(wait=SLOW_COPY):     # only slow: its page is the one to open
+            open_browser(url)
+            return
+        port = spare_copy()
+        if port:                                # started before on a spare port: open that one again
+            open_browser('http://127.0.0.1:%d' % port)
+            return
+        port = spare_port()
+        if port:
+            print('Port %d is taken by a Save Garage that no longer answers, or by another program. This one uses port %d. '
+                  'Restarting the computer closes the old one.' % (PORT, port), flush=True)
+            PORT, url = port, 'http://127.0.0.1:%d' % port
+            os.environ['SAVEGARAGE_PORT'] = str(port)       # Restart now comes back at the same address
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+    except OSError as e:                        # 1.69.0 (GitHub #678): a file or a dead link where the folder belongs
+        sys.exit('Save Garage can\'t use its data folder %s (%s). If something else has that name, such as a file or a link '
+                 'to a drive that isn\'t there, move it away and start Save Garage again.' % (DATA, e.strerror or e))
+    if privports.sudo_owner():                  # started with sudo (#374): what it makes stays the user's
+        import signal
+        give_back_data()
+        atexit.register(give_back_data)
+        threading.Thread(target=give_back_watch, daemon=True).start()
+        for name in ('SIGHUP', 'SIGTERM'):      # a closed Terminal window: exit through atexit, not around it
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), lambda *_: sys.exit(0))
     private_data_folder()                       # saves, backups and pairings: this user's only (secapp-160)
     load_signin()                               # and a config.json holding a sign-in that others could read is made private
     settle_all_swaps()                          # saves whose edits were being saved when Save Garage was closed (1.57.0)
@@ -10854,6 +12222,7 @@ def main():
     if open_ui:
         open_browser(url)
     UPDATER.start()
+    AWAKE.enable()                              # awake-161: from now on a job keeps the computer from sleeping
     ACCOUNT_INFO['live'] = True
     account_check()                             # the signed-in account's name and Priority (1.59.0), in the background
     srv.serve_forever()
@@ -10861,6 +12230,7 @@ def main():
         srv.server_close()
         kill_proc()
         cleanup_session_pairings()
+        awake_off()
         print('Save Garage is restarting to install %s' % (UPDATER.public().get('latest') or 'the update'), flush=True)
         updater.restart_process(chosen=UPDATER.chosen)
 

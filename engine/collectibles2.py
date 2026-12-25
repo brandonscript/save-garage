@@ -152,6 +152,12 @@ CARD SETS (1.55.0, experimental 'cardsets'; choice['cards'] = 'sets_but_one', ne
   real pickup, which then completes the set, in case Don't Touch My Deck only counts at a pickup. In five teams (amhero,
   eduni, joh, n1n, ratface) every player has three or more colours, so three cards stay. A team where every player has a
   card touched is left as it is (no player left). Logged as card_sets_left_open with the cards left on the map.
+  Tested on an Xbox (GitHub #403, 1.60.0): picking up the cards left completed JOH, Eduni and N1N and gave the trophy.
+  The names: the lists of cards left (and CARDS BACK's) use CARD_SHOWN, the name the game's Collections menu shows.
+  For the cards left in those three sets the game shows another player than the card item's name: JOH kelly keys
+  show as Zaria, Eduni effects as Right Wing, N1N serena as Meghan (carddata.SHOWN, "<player> (n of 3)", the colour
+  per key not known). The partners are not swapped: SARC0001 (game-written) picked up n1nmeghanbronze and got the
+  Meghan - Bronze item, in pickup order. The keys, items and item labels are unchanged.
 
 CARDS BACK (1.56.0, GitHub #121, experimental 'cardsback'; choice['repair'] 'cards_back' with choice['card_sets'])
   Players whose cards an older bulk edit marked all found can't earn Don't Touch My Deck: every pickup "completes" a
@@ -307,8 +313,8 @@ KENTON'S MISSIONS (1.60.0; Discord thread 1581335750933348522, .trepidation: "So
   treasure with KENTON_BURST found treasures within KENTON_BURST_S seconds of it: the owner's dives reach 11, the
   sweeps 30) goes back to all zero, the counter goes down to what the items still found back (the checklist's own
   rule: the Ocio set when its pickups hold 10 doubloons, and a set per 6 treasures), never up, and the line follows
-  (pct32(min(n, 5), 5)). Treasures the player brought back keep their own times. Not tested on a PS5: whether the
-  treasures spawn at their wrecks again and Kenton takes them.
+  (pct32(min(n, 5), 5)). Treasures the player brought back keep their own times. Tested in the game by a player on
+  an Xbox (GitHub #215, Lozz1e): after the undo the Island Dreams treasure scan worked again. Not tested on a PS5 yet.
 
 BOOKS AND COMICS (1.60.0; Discord, red.john666: Save Garage gave 25 of 30)
   The line counts 34 (11 magazines, 12 books, 4 comics, 7 book swaps), 30 needed; up to 1.59 only 19 keys were
@@ -442,6 +448,13 @@ MAGAZINES = {t: fl.joaat('collectiblemagazine' + t) for t in MAGAZINE_TOPICS}
 # not cracked; with bddb04f2, 13 of the 16)
 MAGAZINE_BOOKS = (0x01832c64, 0x224543af, 0x366ba856, 0x4354f2a1, 0x6e69f5f0, 0x71722012, 0x970debe3, 0xb472752c,
                   0xb62aeacf, 0xdcda07aa, 0xf117fc1a, 0xf23c4e7e)
+# Book titles (GitHub #266): three of those books by title, from one fresh game saved before and after each pickup.
+# Ashes of Glory (Jason's bedroom, after Pipework) is the only key new between the save before it and the one after;
+# Orca: A Whole Different Animal (Jason's house, between the last two house repairs) the same. Lethal By Design (Gone
+# Fishing) is the only book or comic in the first save, made after Gone Fishing and Gear Up, whose other find is the
+# fishing magazine. Titles as the game's map text writes them (ui/map/places.json).
+MAGAZINE_BOOK_TITLES = {0xf23c4e7e: 'Lethal By Design', 0x01832c64: 'Ashes of Glory',
+                        0x970debe3: 'Orca: A Whole Different Animal'}
 # the A1 find that moved the line 1 -> 2 (a book or comic), then the 12 above: labelled by their hex ids
 MAGAZINE_UNNAMED = dict([('bddb04f2', 0xbddb04f2)] + [('%08x' % k, k) for k in MAGAZINE_BOOKS])
 MAGAZINE_LINE_TOTAL = 34                                  # 11 magazines + 12 books + 4 comics + 7 book swaps (30 needed)
@@ -540,6 +553,9 @@ CARD_ITEM = {k: i for k, i, _, _, _ in carddata.CARDS}
 CARD_TEAM = {k: t for k, _, t, _, _ in carddata.CARDS}
 CARD_PLAYER = {k: p for k, _, _, p, _ in carddata.CARDS}
 CARD_LABEL = {k: lb for k, _, _, _, lb in carddata.CARDS}
+# GitHub #403: the name a player looks for in the game (the Collections menu), used by the lists of cards left on the
+# map; for three players the game shows another player than the card item's own name (carddata.SHOWN)
+CARD_SHOWN = {k: carddata.SHOWN.get(k, lb) for k, lb in CARD_LABEL.items()}
 CARD_TEAMS = tuple(dict.fromkeys(t for _, _, t, _, _ in carddata.CARDS))
 CARD_CHARACTERS = ('lucia', 'jason')
 
@@ -1044,7 +1060,9 @@ def read(b):
     cat('magazines', 'MAGAZINES, BOOKS & COMICS FOUND', len(mags), fm, _line(st, 'magazines'),
         {'named': {n: fl.hexid(k) for n, k in MAGAZINES.items()}, 'unnamed': sorted(MAGAZINE_UNNAMED),
          'probable': [fl.hexid(k) for k in MAGAZINE_PROBABLE], 'probableFound': _found(tabs, U, MAGAZINE_PROBABLE)[0],
-         'books': [fl.hexid(k) for k in MAGAZINE_BOOKS], 'gameTotal': MAGAZINE_LINE_TOTAL, 'needed': 30,
+         'books': [fl.hexid(k) for k in MAGAZINE_BOOKS],
+         'bookTitles': {fl.hexid(k): t for k, t in MAGAZINE_BOOK_TITLES.items()},
+         'gameTotal': MAGAZINE_LINE_TOTAL, 'needed': 30,
          'identified': len(mags) + len(BOOKSWAPS), 'notIdentified': MAGAZINE_LINE_TOTAL - len(mags) - len(BOOKSWAPS)})
     cat('bookswaps', 'MAGAZINES, BOOKS & COMICS FOUND (book swaps)', len(BOOKSWAPS), fb, _line(st, 'magazines'),
         {'names': 'collectiblelibrarybook001..007', 'gameTotal': 7})
@@ -1057,7 +1075,7 @@ def read(b):
     back = None if back_rows is None else _back_plan(tabs, stamps, back_rows)
     back_read = None if back is None else {
         'teams': [{'team': x['team'], 'name': x['name'], 'status': x['status'], 'player': x['player'],
-                   'cards': [CARD_LABEL[k] for k in x['keys']], 'keys': [fl.hexid(k) for k in x['keys']],
+                   'cards': [CARD_SHOWN[k] for k in x['keys']], 'keys': [fl.hexid(k) for k in x['keys']],
                    'pockets': x['pockets']} for x in back],
         'ready': [x['team'] for x in back if x['status'] == 'ready'],
         'open': [x['team'] for x in back if x['status'] == 'open'],
@@ -1076,7 +1094,7 @@ def read(b):
          'needs': "choice['card_items'] = 'skip' or 'give' (with card_character: one pocket row per card found)",
          'items': card_items, 'activeCharacter': active,
          'setsButOne': {'teams': [{'team': p['team'], 'name': p['name'], 'player': p['player'],
-                                   'leftOut': [CARD_LABEL[k] for k in p['leftOut']],
+                                   'leftOut': [CARD_SHOWN[k] for k in p['leftOut']],
                                    'toMark': sum(1 for k in p['mark'] if not any(_entry(tabs, I, tabs[I]['pos'][k][0])))}
                                   for p in plan],
                         'open': sum(1 for p in plan if p['player']),
@@ -1472,7 +1490,7 @@ def apply(b, choice=None):
     if plan is not None:
         log.append({'what': 'card_sets_left_open', 'experimental': True,
                     'teams': [{'team': p['team'], 'name': p['name'], 'player': p['player'],
-                               'leftOut': [CARD_LABEL[k] for k in p['leftOut']]} for p in plan]})
+                               'leftOut': [CARD_SHOWN[k] for k in p['leftOut']]} for p in plan]})
 
     # the repairs: entries back to (0, 0)
     unmarked = {'styles': 0, 'collectibles': 0}
@@ -1543,7 +1561,7 @@ def apply(b, choice=None):
             back_log = {'what': 'card_sets_back', 'experimental': True, 'label': 'Collectible cards put back on the map',
                         'from': len(reset), 'to': 0, 'reset': len(reset),
                         'sets': [{'team': x['team'], 'name': x['name'], 'player': x['player'],
-                                  'cards': [CARD_LABEL[k] for k in x['keys']], 'pockets': x['pockets']} for x in done],
+                                  'cards': [CARD_SHOWN[k] for k in x['keys']], 'pockets': x['pockets']} for x in done],
                         'counterLowered': back_cards, 'setsCompleted': st.value(*CARD_SETS_DONE),
                         'cardSetPercent': st.value(TP, 'soldsportscards')}
             log.append(back_log)
@@ -1618,6 +1636,17 @@ def apply(b, choice=None):
         for row in (0x66d7b9dd, 0x69ed6abb):           # which is the flamingos and which the playlists is not known: both are 100
             put(TP, row, 100.0, 'Cocaine flamingos / unique playlists, part of 100% completion')
         log[:] = [x for x in log if x.get('what') != 'flamingo_percent_not_written']
+        if 'unidentified' in cats:
+            # UNIQUE PLAYLISTS (GitHub #543): the completion row is set, but the game unlocks the Collections tab for
+            # Unique Playlists only once a poster is scanned in the game. That per-poster record is not identified in any
+            # save here (the 5 poster keys are among the unnamed unique keys / the scan family, and no save with a scanned
+            # poster exists), and it is not the same as the 146-family scan record WAiNK and underwater get as they are
+            # played. So the line reads 100 but the in-game tab can stay locked until a poster is scanned in game; the
+            # record is not guessed (a key that isn't the game's is never written).
+            log.append({'what': 'playlists_tab_in_game', 'experimental': True,
+                        'note': 'The Unique Playlists line is set to 100, but the game unlocks its Collections tab only '
+                                'once one of its posters is scanned in the game. That per-poster record is not identified, '
+                                'so the tab can stay locked until a poster is scanned in game.'})
     if k_back and k_back['reset'] and k_back['counter'][1] is not None:   # the counter down to what the items still
         if k_back['counter'][1] != k_back['counter'][0]:                    # found back, and the line after it
             put(KENTON_SETS[0], KENTON_SETS[1], k_back['counter'][1], 'Kenton sets completed')

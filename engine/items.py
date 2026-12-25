@@ -133,6 +133,17 @@ ONE BEARD ROW (1.58.0; olireed again: after adding a beard to Jason, the beard c
   (BEARD_SLOTS: facial hair, its colour, chest hair) is left out when Jason already holds a row at that slot or the same
   edit adds one ('barber_slot', 'leftOut'); the Barber (barber.py) replaces his row and the beard in his looks instead.
 
+ONE VEST ROW (1.64.0; lilchungus999 on Discord: body armour bought in a colour at Ammunation reverted to black, only
+  on a save edited with Unlock all clothing or Add everything)
+  The game keeps exactly one vest (body armour) at slotid_wardrobe_armor_torso and treats its colour as permanent
+  (player.py, issue #95): a new colour can't be bought over an existing vest without removing the old one first. The
+  vest's colours are OWNER_ONLY garments the Wardrobe adds one at a time. Picking more than one, or adding one over a
+  vest the character already has, wrote a second row at that one slot; the game then collapses the slot to the vest it
+  recognises (the black one, where nothing else says which), reverting a bought colour to black on the next load. So a
+  vest garment is left out ('vest_slot', 'leftOut') when the character already has one at the wardrobe armour slot or
+  the same edit queued one there; the colour the save has is kept. Remove body armour (World > armour) takes the vest
+  out so the player can buy a new colour in the game.
+
 SIZE
   Items may go up to money.item_cap: money.ITEM_HEADROOM (300) past money.ITEM_MAX (5,492, the most the game itself
   has written for one character, so the most known to load on a PS5; see money.py), or what the character has now
@@ -196,8 +207,9 @@ def item_limit(who, n, add):
 GAME_MAX_KITS, GAME_MAX_PARTS, GAME_MAX_PER_SLOT = 3, 34, 5
 # the guns the game-written saves show with more kits than that, and the most kits seen on each (MORE VERSIONS ON SOME
 # GUNS): Duke 556, Duke 1922, Wortham W-10, Klose K17, Kozlov KZ-59, Girardi ES9, Hawk & Little .38, Fortune & Son
-# Laird 350, Fortune & Son Moreland 850, Zhang Wu Type 9
-GAME_KITS = {0x298d4e30: 8, 0x63701876: 6, 0x241c85a2: 6, 0x5875b5dc: 5, 0x5dd5e66d: 5,
+# Laird 350, Fortune & Son Moreland 850, Zhang Wu Type 9. 1.69.0 (GitHub #589): the Klose K17 is 7, every version there is:
+# two players' saves held six from the game, and both had all seven after DWNPLY's K17 was added and one bought back
+GAME_KITS = {0x298d4e30: 8, 0x63701876: 6, 0x241c85a2: 6, 0x5875b5dc: 7, 0x5dd5e66d: 5,
              0x362c337e: 4, 0xb0942fb7: 4, 0x13a8dc79: 4, 0xf238661c: 4, 0x817f229b: 4}
 
 
@@ -504,6 +516,7 @@ class _Plan:
         self.worn = frozenset()                                  # garments the outfit the character has on holds (WORN NOW)
         self.worn_left = []                                      # garments left out for that (WORN NOW)
         self.beard_left = []                                     # facial hair items left out (ONE BEARD ROW)
+        self.vest_left = []                                      # vest colours left out (ONE VEST ROW)
         self.styles = None                                       # the hairstyles the looks wear (Wardrobe adds only)
         self.hair_left = []                                      # hairstyles and hair colours left out (ONE HAIR ROW)
 
@@ -605,6 +618,14 @@ class _Plan:
         st = self.st
         return {r['slot'] for r in st.view['rows'] if r['list'] == 1 and r['parent_guid'] == st.wardrobe}
 
+    def _vest_at_wardrobe(self):
+        """Whether the character already holds a vest at the wardrobe armour slot, or this add has queued one there
+        (ONE VEST ROW): the game keeps exactly one vest at slotid_wardrobe_armor_torso and treats its colour as
+        permanent (player.py, issue #95), so a second one written there reverts the worn colour to black on load."""
+        st = self.st
+        return (any(r['slot'] == VEST_WORN_SLOT and r['item'] in VEST_ROWS for r in st.view['rows'])
+                or any(r['slot'] == VEST_WORN_SLOT and r['item'] in VEST_GARMENTS for r in self.rows))
+
     def wear(self, x):
         c, st = ITEMS[x], self.st
         if x in st.have or x in self.new_items:
@@ -613,6 +634,9 @@ class _Plan:
             self.worn_left.append(x)
             return 'worn_piece'
         slot = _h(c['s'])
+        if x in OWNER_ONLY and slot == VEST_WORN_SLOT and self._vest_at_wardrobe():
+            self.vest_left.append(x)                             # ONE VEST ROW: never a second vest at the wardrobe armour slot
+            return 'vest_slot'
         if self.who == 'jason' and c['l'] == 1 and slot in BEARD_SLOTS and (
                 slot in self.held_slots() or any(r['list'] == 1 and r['slot'] == slot for r in self.rows)):
             self.beard_left.append(x)                            # ONE BEARD ROW: never a second row at a barber slot of his
@@ -657,6 +681,8 @@ def worn_kits(b):
 
 HAIR_LEFT = {'lucia': 'Hair left out (Lucia), pick it in the Barber, which puts it on her looks too: %s',
              'jason': 'Hair left out (Jason), pick it in the Barber, which puts it on his looks too: %s'}
+VEST_LEFT = {'lucia': 'Body armour left out (Lucia), she already has a vest and the game keeps its colour; use Remove body armour under World first to pick a new colour in the game: %s',
+             'jason': 'Body armour left out (Jason), he already has a vest and the game keeps its colour; use Remove body armour under World first to pick a new colour in the game: %s'}
 
 
 def _hair_rows(entries):
@@ -1142,6 +1168,10 @@ def _left_out_log(plans):
                         % (NAME[who], ', '.join(_item_name(x) for x in p.beard_left)),
                         'from': '', 'to': len(p.beard_left), 'character': who, 'step': 'barber_slot',
                         'leftOut': len(p.beard_left), 'items': ['%08x' % x for x in p.beard_left]})
+        if p.vest_left:                                         # ONE VEST ROW
+            out.append({'what': 'items', 'label': VEST_LEFT[who] % ', '.join(_item_name(x) for x in p.vest_left),
+                        'from': '', 'to': len(p.vest_left), 'character': who, 'step': 'vest_slot',
+                        'leftOut': len(p.vest_left), 'items': ['%08x' % x for x in p.vest_left]})
     for who in sorted(plans, key=NTH.get):
         lo = plans[who].left_out
         if not lo:
@@ -1442,7 +1472,8 @@ def salon_report(b):
     and 'flags', the things that don't look like a game-written save:
       several     more than one row at a slot where the game keeps one (the state that sticks the shop)
       unlisted    a row the catalogue doesn't list (taken out by the button since 1.52.0), at a hair, make-up, nail or
-                  grillz slot
+                  grillz slot. Not a hairstyle or colour the game's salon sells this character (1.69.0, GitHub #771: a
+                  ponytail and Jet Black bought in the game read as something no game-written save has)
       tattoo_left a main-list tattoo row the catalogue doesn't list: the button leaves it, as it leaves every tattoo the
                   game wrote (a character owns many: story, reward and parlour tattoos). 1.54.0 called it 'unlisted' and
                   said the button takes it out, which it never did for a tattoo (ririlicious.png, Discord, 7 Dec 2026:
@@ -1459,6 +1490,7 @@ def salon_report(b):
         _, invs = guns._inventories(fl.Save(b).text(SEC))
     except (fl.FeatureError, money.SaveError, ValueError, KeyError, TypeError, IndexError):
         return {'problem': 'items_layout', 'characters': {}}
+    import barber
     out = {}
     for who, _, nth in CHARACTERS:
         try:
@@ -1467,6 +1499,7 @@ def salon_report(b):
             out[who] = {'problem': 'items_layout'}
             continue
         parents = {r['parent_guid'] for r in v['rows'] if r['parent_guid'] != r['guid']}
+        sold = {x for by in barber.BY_ID.get(who, {}).values() for x, o in by.items() if o['source'] == 'barber'}
         slots, flags = {}, []
         for r in v['rows']:
             if r['slot'] not in SHOP_SLOTS and r['slot'] != TATTOO_SLOT:
@@ -1477,13 +1510,13 @@ def salon_report(b):
             kind = _shop_kind(r, v)
             removable = bool(kind) and r['guid'] not in parents
             row = {'item': '%08x' % r['item'], 'name': _shop_name(r['item']),
-                   'list': r['list'], 'listed': e is not None, 'removable': removable}
+                   'list': r['list'], 'listed': e is not None or '%08x' % r['item'] in sold, 'removable': removable}
             slots.setdefault('%08x' % r['slot'], []).append(row)
             if not removable and (r['slot'] != TATTOO_SLOT or r['list'] != 1):  # the game's own tattoos: many is normal
                 flags.append({'flag': 'kept', 'slot': '%08x' % r['slot'], 'item': row['item'], 'list': r['list']})
             elif r['slot'] == TATTOO_SLOT and not removable:     # never 'unlisted': the button doesn't take it out
                 flags.append({'flag': 'tattoo_left', 'slot': '%08x' % r['slot'], 'item': row['item']})
-            elif e is None:
+            elif not row['listed']:
                 flags.append({'flag': 'unlisted', 'slot': '%08x' % r['slot'], 'item': row['item']})
         for sl, rows in slots.items():
             if int(sl, 16) != TATTOO_SLOT and len(rows) > 1:
@@ -1684,6 +1717,10 @@ VEST_GARMENTS = frozenset({J('garment_s01_armortorsomilitary_%s_000_%03d' % (g, 
 # (outfits.owned_only): an outfit never adds one to the wardrobe (outfits.py, outfiteditor.py), as a vest Lucia hadn't
 # bought hid her Cartel Heist (1.57.0). Remove body armour takes them out with the rest (VEST_GARMENTS).
 OWNER_ONLY = VEST_GARMENTS
+# 1.69.0 (GitHub #778): _005 to _008 are the same vest again in Black, Brown, Brown Camo and Earthy Green. A save can hold
+# them at the vest's own row beside the four above, and Remove body armour refused all of that character's vests over
+# them. They are taken out with the rest; the Wardrobe doesn't offer them.
+VEST_ROWS = VEST_GARMENTS | {J('garment_s01_armortorsomilitary_%s_000_%03d' % (g, v)) for g in ('fr1', 'mr1') for v in (5, 6, 7, 8)}
 VEST_SLOTS = frozenset(J(n) for n in ('slotid_wardrobe_armor_torso', 'slotid_locker_armor_01', 'slotid_locker_armor_02',
                                       'slotid_locker_armor_03'))
 VEST_WORN_SLOT = J('slotid_wardrobe_armor_torso')
@@ -1712,7 +1749,7 @@ def _vest_plan(inv, who):
     parents_in_use = {r['parent_guid'] for r in v['rows'] if r['parent_guid'] != r['guid']}
     rows = []
     for r in v['rows']:
-        vest = r['item'] in VEST_GARMENTS
+        vest = r['item'] in VEST_ROWS
         if not vest and r['slot'] not in VEST_SLOTS:
             continue
         if not vest or r['list'] != 4 or r['guid'] in parents_in_use:
@@ -1734,8 +1771,9 @@ def _vest_plan(inv, who):
 
 
 def vest_status(inv_txt):
-    """{who: {'vests', 'worn', 'locker', 'wardrobe'} | {'problem': code}} from the Inventory section's text: how many vest
-    rows remove_vests would take out of each character's inventory. Read only."""
+    """{who: {'vests', 'newRows', 'worn', 'locker', 'wardrobe'} | {'problem': code}} from the Inventory section's text: how
+    many vest rows remove_vests would take out of each character's inventory, and how many of them are _005 to _008, which
+    nobody has seen come out in the game yet (the page says Experimental). Read only."""
     try:
         _, invs = guns._inventories(inv_txt)
     except (fl.FeatureError, money.SaveError, ValueError, KeyError, TypeError, IndexError):
@@ -1750,7 +1788,8 @@ def vest_status(inv_txt):
         except (IndexError, KeyError, TypeError):
             out[who] = {'problem': 'armour_layout'}
             continue
-        out[who] = {'vests': len(rows), 'worn': sum(1 for r in rows if r['equipped']),
+        out[who] = {'vests': len(rows), 'newRows': sum(1 for r in rows if r['item'] not in VEST_GARMENTS),
+                    'worn': sum(1 for r in rows if r['equipped']),
                     'locker': sum(1 for r in rows if r['locker']), 'wardrobe': sum(1 for r in rows if not r['locker'])}
     return out
 

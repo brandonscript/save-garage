@@ -77,7 +77,7 @@ class Page(unittest.TestCase):
         self.assertTrue(lines['late'].startswith('Key service: answered too late'), lines['late'])
         script = r'''
 const S = {}; const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); const ic = n => `<i data-ic="${n}"></i>`;
-const AFTER_DELETE = 'after delete'; const PS5_TRANSFER = 'transfer path';
+const AFTER_DELETE = 'after delete'; const PS5_TRANSFER = 'transfer path'; const DELETED_ALREADY = [];
 const helpLink = () => '<a>More help</a>'; const guideLink = () => '';
 const L = JSON.parse(process.argv[1]);
 ''' + page_block() + r'''
@@ -209,7 +209,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(UI.count(SLOW), 1)
 
     def test_words_in_every_language(self):
-        self.assertEqual(len(LANGS), 14)
+        self.assertEqual(len(LANGS), 15)
         for w in WORDS:
             self.assertIn(w, UI)
             for code, d in LANGS.items():

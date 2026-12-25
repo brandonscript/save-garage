@@ -82,9 +82,12 @@ class Codes(unittest.TestCase):
         self.assertIn(SUIT, {r['hash']} | {o['hash'] for o in r['others']})
 
     def test_invalid_codes_are_refused(self):
-        for c in ('', '   ', 'xyz!', '0x123', '123456789', '0x12345G78', 'g', '9abc_def', 'name with spaces', None, 12345678):
+        for c in ('', '   ', 'xyz!', '0x12345G78', 'g', 'name with spaces', None, 12345678):
             with self.subTest(c=c):
                 self.assertEqual(code(lambda: C.lookup(c)), 'bad_code')
+        for c in ('0x123', '123456789', '9abc_def'):                                 # 1.68.0: only hex digits, but not 8 of them
+            with self.subTest(c=c):
+                self.assertEqual(code(lambda: C.lookup(c)), 'incomplete_code')
 
     def test_unknown_codes_are_refused_plainly(self):
         for c in ('12345678', '0xFFFFFFFE', 'garment_nothing_like_this_at_all'):
@@ -276,7 +279,7 @@ class NpcHair(unittest.TestCase):
                 self.assertEqual(worn[i], {('fr1', model + '_full')})
 
     def test_names_in_every_language(self):
-        self.assertEqual(len(LANGS), 14)
+        self.assertEqual(len(LANGS), 15)
         keys = [n for _, n, _, _ in SH.NPC_STYLES] + ['Other characters', 'Add by item code', TP.NO_LUCIA_MASCOT,
                                                       'Save Garage doesn’t know this code', 'How do I add an item by its code?']
         for k in keys:

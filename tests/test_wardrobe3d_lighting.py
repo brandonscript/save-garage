@@ -234,7 +234,11 @@ console.log(JSON.stringify({fr, n: t.length, area, sizes: L.ASPECTS.map(a => P.p
         self.assertEqual(out['odd'], 'save-garage-outfit-photo-20260102-030405.png')
         h = out['html']
         self.assertIn('value="9:16" checked', h)
-        self.assertIn('<option value="4096" selected><Huge, 4096 px></option>', h, 'the size menu goes through ctx.t')
+        # the size menu goes through ctx.t, and what comes back (a translation file's words) is written as text, never
+        # as markup (security scan, 24 December 2026: it went into the page as it was)
+        self.assertIn('<option value="4096" selected>&#60;Huge, 4096 px&#62;</option>', h)
+        self.assertNotIn('<Huge', h)
+        self.assertEqual(len(re.findall(r'<option value="\d+"(?: selected)?>&#60;[A-Za-z]+, \d+ px&#62;</option>', h)), h.count('<option'))
         self.assertIn('data-wdx-lt-shoot', h)
         self.assertNotIn('data-wdx-lt-hq checked', h)
         for cls in re.findall(r'class="([^"$]*)"', h):
@@ -275,7 +279,7 @@ class Files(unittest.TestCase):
         for s in STRINGS:
             probe = s.split('{0}')[0].rstrip(', ') or s
             self.assertIn(probe[:20], src, s)
-        self.assertEqual(len(LANGS), 14)
+        self.assertEqual(len(LANGS), 15)
         for code, d in LANGS.items():
             if code == 'en':
                 continue
