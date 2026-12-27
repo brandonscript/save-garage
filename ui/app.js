@@ -4947,7 +4947,14 @@
   }
 
   const SAVE_SORTS = {slot: 'Slot number', newest: 'Newest first', name: 'Name (A–Z)'};
-  let saveSort = 'slot';
+  const SAVE_SORT_KEY = 'sg.save-picker.sort';
+  let saveSort = (() => {
+    try {
+      const order = localStorage.getItem(SAVE_SORT_KEY);
+      if (Object.hasOwn(SAVE_SORTS, order)) return order;
+    } catch { /* storage off */ }
+    return 'slot';
+  })();
 
   function sortSavePicker(slots, order) {
     const slotOrder = (a, b) => Number(isAuto(b)) - Number(isAuto(a))
@@ -35270,6 +35277,7 @@
     const el = e.target;
     if (el.hasAttribute('data-save-sort') && Object.hasOwn(SAVE_SORTS, el.value)) {
       saveSort = el.value;
+      try { localStorage.setItem(SAVE_SORT_KEY, saveSort); } catch { /* this page only */ }
       S.mainKey = ''; renderMain();
       main.querySelector('[data-save-sort]')?.focus({preventScroll: true});
       return;
