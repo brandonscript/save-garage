@@ -2889,7 +2889,7 @@
     const s = slotOf(S.slot);
     const key = view === 'help' || view === 'discord' ? view : [view, view === 'credits' ? flowView(st) : '', st.console?.host, st.paired, st.pairingStatus, st.rememberPairing, st.hasSession, S.sig, st.readyToUpload,   // Help and Join Discord never change (Help's open answers stay open)
       view === 'edit' ? [S.slot, S.tab, job.kind === 'recover' && job.status === 'done', st.reuseSummary?.localGroup && st.reuseSummary.sourceDate, S.detail[S.slot] ? 1 : 0, S.stats[S.slot] ? 1 : 0, S.items[S.slot] ? 1 : 0, S.catalog ? 1 : 0, S.garage[S.slot] ? 1 : 0, s?.modified, JSON.stringify(s?.applied || null), s?.decrypt || '', s?.decryptError?.code || '', s?.decryptStale ? 1 : 0,
-        (st.slots || []).map(x => x.decrypt || '').join('')].join(',') : '',
+        (st.slots || []).map(x => x.decrypt || '').join(''), st.garlic?.priority].join(',') : '',
       view === 'connect' ? [S.searching, JSON.stringify(S.consoles)].join(',') : '',
       ['connect', 'download'].includes(view) ? [st.savesHere, st.savesFolder].join(',') : '',
       view === 'send' ? [st.backupReady, sentBack(job), (st.slots || []).map(x => x.modified).join(''), keyBlock(st)?.why || '',
@@ -5146,14 +5146,14 @@
   async function decryptRemainingSaves() {
     const st = S.state;
     const selectionId = st?.selectionId;
-    if (!selectionId || st.localEdit || st.webEdit || bulkDecryptSelection === selectionId) return;
+    if (!selectionId || st.localEdit || st.webEdit || !gsPrio() || bulkDecryptSelection === selectionId) return;
     const files = st.slots.filter(canQueueDecrypt).map(s => s.file);
     bulkDecryptSelection = selectionId;
     S.mainKey = ''; renderMain();
     try {
       // Each response contains a state snapshot. Submit in order so an older response cannot undo a newer one.
       for (const file of files) {
-        if (S.state?.selectionId !== selectionId) break;
+        if (S.state?.selectionId !== selectionId || !gsPrio()) break;
         await decryptSlot(file);
       }
     } finally {
@@ -5254,12 +5254,14 @@
     const multi = (st.slots || []).length > 1;     // a file opened on its own is the only save: no row to choose from
     const remaining = st.slots.filter(canQueueDecrypt).length;
     const bulkBusy = !!st.selectionId && bulkDecryptSelection === st.selectionId;
-    const bulkTip = T('GarlicSaves Priority is recommended. Without it, bulk decryption can be slow and more prone to failures.');
+    const bulkTip = gsPrio() ? '' : T(st.garlic?.priority === false
+      ? 'Bulk decryption requires GarlicSaves Priority. You can still decrypt saves individually.'
+      : 'GarlicSaves Priority hasn’t been confirmed. You can still decrypt saves individually.');
     const row = `<div class="row save-picker-controls">
         <label>Sort saves <select data-save-sort>${Object.entries(SAVE_SORTS).map(([id, name]) =>
           `<option value="${id}" ${id === saveSort ? 'selected' : ''}>${name}</option>`).join('')}</select></label>
         ${st.selectionId && !st.localEdit && !st.webEdit && (remaining || bulkBusy)
-          ? `<button type="button" class="btn small quiet" data-act="decrypt-remaining" title="${esc(bulkTip)}"
+          ? `<button type="button" class="btn small quiet" data-act="decrypt-remaining" title="${esc(bulkTip)}" aria-disabled="${!!bulkTip || bulkBusy}"
               ${bulkBusy ? 'disabled' : ''}>${bulkBusy ? 'Queueing saves…' : 'Decrypt remaining saves'}</button>` : ''}
       </div>
       <div class="saves" role="group" aria-label="Choose a save">${sortSavePicker(st.slots, saveSort).map(x => `
