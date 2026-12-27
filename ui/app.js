@@ -5155,6 +5155,7 @@
     const selectionId = st?.selectionId;
     if (!selectionId || st.localEdit || st.webEdit || !gsPrio() || bulkDecryptSelection === selectionId) return;
     const files = st.slots.filter(canQueueDecrypt).map(s => s.file);
+    if (!files.length) return;
     bulkDecryptSelection = selectionId;
     S.mainKey = ''; renderMain();
     try {
@@ -5261,13 +5262,13 @@
     const multi = (st.slots || []).length > 1;     // a file opened on its own is the only save: no row to choose from
     const remaining = st.slots.filter(canQueueDecrypt).length;
     const bulkBusy = !!st.selectionId && bulkDecryptSelection === st.selectionId;
-    const bulkTip = gsPrio() ? '' : T(st.garlic?.priority === false
+    const bulkTip = !remaining && !bulkBusy ? T('No saves left to decrypt.') : gsPrio() ? '' : T(st.garlic?.priority === false
       ? 'Bulk decryption requires GarlicSaves Priority. You can still decrypt saves individually.'
       : 'GarlicSaves Priority hasn’t been confirmed. You can still decrypt saves individually.');
     const row = `<div class="row save-picker-controls">
         <label>Sort saves <select data-save-sort>${Object.entries(SAVE_SORTS).map(([id, name]) =>
           `<option value="${id}" ${id === saveSort ? 'selected' : ''}>${name}</option>`).join('')}</select></label>
-        ${st.selectionId && !st.localEdit && !st.webEdit && (remaining || bulkBusy)
+        ${st.selectionId && !st.localEdit && !st.webEdit
           ? `<button type="button" class="btn small quiet" data-act="decrypt-remaining" title="${esc(bulkTip)}" aria-disabled="${!!bulkTip || bulkBusy}"
               ${bulkBusy ? 'disabled' : ''}>${bulkBusy ? 'Queueing saves…' : 'Decrypt remaining saves'}</button>` : ''}
       </div>
