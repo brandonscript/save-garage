@@ -1346,7 +1346,7 @@ PROPERTIES = (
     (0x3a65e599, 'edition', '', 'Paradise Garage (Ultimate Edition, likely)', 0xbad2e902, ((0xbd18c60d, 0x8d67a626, 1, 0xb614395b, 2), (0xbd18c60d, 0xbbaa729f, 3, 0xb614395b, 4)), 'game', 0x7f587594, 15, True, False, False),
     (0x6b73f22b, 'edition', '', 'Port Gellhorn Station Garage', 0xbad2e902, ((0xfb720888, 0x8d67a626, 1, 0xb614395b, 2),), 'game', None, None, True, False, False),
     (0x54b80379, 'unavailable', '', '', 0xbad2e902, ((0x1c1b96ff, 0x8d67a626, 1, 0xb614395b, 2),), 'mega', 0x6df5d2cf, 0, True, False, False),
-    (0x5f5294a6, 'unavailable', '', '', 0xbad2e902, ((0x2b19af29, 0x8d67a626, 1, 0xb614395b, 2),), 'mega', 0x7f587594, 0, True, False, False),
+    (0x5f5294a6, 'unavailable', '', 'Scuttlebutt Drive Garage', 0xbad2e902, ((0x2b19af29, 0x8d67a626, 1, 0xb614395b, 2),), 'mega', 0x7f587594, 0, True, False, False),
     (0x85e736e9, 'safehouse', 'property_jason_safehouse', "Jason's safehouse", 0xbad2e902, ((0x29a5f3a0, 0xbbaa729f, 1, 0xb614395b, 2),), 'game', None, None, False, False, False),
     (0x2bfc1c7d, 'safehouse', 'property_motel_portgellhorn', 'Port Gellhorn motel', 0xbad2e902, ((0x29a5f3a0, 0xbbaa729f, 1, 0x87d55cde, 2),), 'game', None, None, False, False, False),
     (0x3bbf01dd, 'safehouse', 'property_apartment_bayside', 'Bayside Apartment', 0xbad2e902, ((0x29a5f3a0, 0xbbaa729f, 1, 0x87d55cde, 2),), 'game', None, None, False, False, False),
