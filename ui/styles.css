@@ -650,6 +650,7 @@ input.ip { width: 11.5rem; font-weight: 600; direction: ltr; }
 /* ================================================================ edit: the saves, the round section buttons, the overview */
 /* the save cards: a grid of equal columns that fills the row and wraps, so the cards line up at every width
    (one column on a narrow phone, two from ~22rem, as many as fit after that; a short list stretches to fill the row) */
+.save-picker-controls { margin-block: var(--sg-space-3); }
 .saves { --save-min: 12.5rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--save-min)), 1fr)); align-items: stretch;
   gap: var(--sg-space-2); padding: 4px; margin: -4px -4px var(--sg-space-5); }
 @media (max-width: 30rem) { .saves { --save-min: 9.5rem; } }
