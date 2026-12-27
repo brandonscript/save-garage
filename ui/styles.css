@@ -651,8 +651,8 @@ input.ip { width: 11.5rem; font-weight: 600; direction: ltr; }
 /* the save cards: a grid of equal columns that fills the row and wraps, so the cards line up at every width
    (one column on a narrow phone, two from ~22rem, as many as fit after that; a short list stretches to fill the row) */
 .save-picker-controls { align-items: flex-end; margin-block: var(--sg-space-3); }
-.save-picker-controls label { display: grid; gap: var(--sg-space-2); }
-.save-picker-controls select { min-inline-size: min(11rem, 100%); }
+.save-picker-controls label { display: grid; gap: var(--sg-space-2); min-inline-size: min(11rem, 100%); max-inline-size: 100%; }
+.save-picker-controls select { inline-size: 100%; min-inline-size: 0; }
 .save-picker-controls [aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
 .saves { --save-min: 12.5rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--save-min)), 1fr)); align-items: stretch;
   gap: var(--sg-space-2); padding: 4px; margin: -4px -4px var(--sg-space-5); }
