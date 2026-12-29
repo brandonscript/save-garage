@@ -1985,13 +1985,9 @@
   const label = s => isAuto(s) ? 'Autosave' : (m => m ? `Manual save ${Number(m[1]) + 1}` : 'Manual save')(/SARC([0-9]{4})$/.exec(s.inner || s.file || ''));
   // the slot as a badge, next to the save's title in the save bar and the save picker
   const slotTag = s => `<span class="slot-tag${isAuto(s) ? ' is-auto' : ''}">${label(s)}</span>`;
-  // 1.61.0 (qol_161 item 5; Discord, leyospazz "decrypted my autosave... can I copy to a manual", alxera_, z3mv: "you
-  // probably selected the autosave"): where a save is chosen (the Edit step's save row, a download's saves in Open a save
-  // on this computer) the manual saves come first and the Autosave last, its badge saying what it is. Only the list's
-  // order: the save the page opens after a download (sortedSlots, app.py page_order) and the decrypt order stay.
+  // Keep the Autosave distinct from manual slots in the save picker.
   const AUTO_TAG = 'Autosave: loaded with Continue';
   const pickTag = s => isAuto(s) ? `<span class="slot-tag is-auto">${AUTO_TAG}</span>` : slotTag(s);
-  const manualFirst = list => [...list.filter(x => !isAuto(x)), ...list.filter(x => isAuto(x))];
   // 1.60.0 (staff, kidsonyerks: "how do i know what the latest save is? the tool used to tell me the sarc"): the save's
   // own file id beside its slot badge, as the PS5's and the Xbox's folders name it: SARC0000 to SARC0014 for the manual
   // saves (SARC0000 is Manual save 1), memory.dat for the PS5's Autosave (sdimg_sce_sdmemory), SARC0015 for the Xbox's.
@@ -2930,7 +2926,7 @@
     const s = slotOf(S.slot);
     const key = view === 'help' || view === 'discord' || view === 'safety' ? view : [view, view === 'credits' ? flowView(st) : '', st.console?.host, st.paired, st.pairingStatus, st.rememberPairing, st.hasSession, S.sig, st.readyToUpload,   // Help and Join Discord never change (Help's open answers stay open)
       view === 'edit' ? [S.slot, S.tab, job.kind === 'recover' && job.status === 'done', st.reuseSummary?.localGroup && st.reuseSummary.sourceDate, S.detail[S.slot] ? 1 : 0, S.stats[S.slot] ? 1 : 0, S.items[S.slot] ? 1 : 0, S.catalog ? 1 : 0, S.garage[S.slot] ? 1 : 0, s?.modified, JSON.stringify(s?.applied || null), s?.decrypt || '', s?.decryptError?.code || '', s?.decryptStale ? 1 : 0,
-        (st.slots || []).map(x => x.decrypt || '').join('')].join(',') : '',
+        (st.slots || []).map(x => x.decrypt || '').join(''), st.garlic?.priority].join(',') : '',
       view === 'connect' ? [S.searching, JSON.stringify(S.consoles)].join(',') : '',
       ['connect', 'download'].includes(view) ? [st.savesHere, st.savesFolder].join(',') : '',
       view === 'connect' ? !!st.garlic?.signedIn && !st.garlic.devKey : '',
@@ -5118,6 +5114,32 @@
     return [...(st.slots || [])].sort((a, b) => (b.file === 'sdimg_sce_sdmemory') - (a.file === 'sdimg_sce_sdmemory') || b.file.localeCompare(a.file));
   }
 
+  const SAVE_SORTS = {slot: 'Slot number', newest: 'Newest first', name: 'Name (A–Z)'};
+  const SAVE_SORT_KEY = 'sg.save-picker.sort';
+  let saveSort = (() => {
+    try {
+      const order = localStorage.getItem(SAVE_SORT_KEY);
+      if (Object.hasOwn(SAVE_SORTS, order)) return order;
+    } catch { /* storage off */ }
+    return 'slot';
+  })();
+
+  function sortSavePicker(slots, order) {
+    const slotOrder = (a, b) => Number(isAuto(b)) - Number(isAuto(a))
+      || (a.inner || a.file).localeCompare(b.inner || b.file, undefined, {numeric: true});
+    const timestamp = s => Date.parse(s.savedAt) || 0;
+    return [...slots].sort((a, b) => {
+      if (order === 'newest') return timestamp(b) - timestamp(a) || slotOrder(a, b);
+      if (order === 'name') {
+        const left = missionName(a), right = missionName(b);
+        return Number(!left) - Number(!right)
+          || left.localeCompare(right, undefined, {sensitivity: 'base', numeric: true})
+          || slotOrder(a, b);
+      }
+      return slotOrder(a, b);
+    });
+  }
+
   // 1.60.0: the open save's own facts the app has already read, as one short line on the Edit home. Its mission is the
   // title and its money and 100% are the line below; what is left is its time played, from the stats the Edit home
   // reads anyway (S.detail's featured time_played: owner 0 is Lucia plus Jason). Nothing is read for it: '' until then.
@@ -5287,8 +5309,33 @@
     if (!x || !(['waiting', 'failed'].includes(x.decrypt) || x.decryptStale) || !S.state?.selectionId) return;
     const retry = !!x.decryptStale;
     x.decrypt = 'queued'; x.decryptStale = false;    // at once, until the answer: no second request for it
-    api('/api/decrypt-slot', {file, selectionId: S.state.selectionId, retry}).then(st => { if (st) onState(st); })
+    const selectionId = S.state.selectionId;
+    return api('/api/decrypt-slot', {file, selectionId, retry})
+      .then(st => { if (st && S.state?.selectionId === selectionId) onState(st); })
       .catch(e => { x.decrypt = 'failed'; x.decryptError = {code: e.code || 'request_failed', detail: e.detail || ''}; S.mainKey = ''; renderMain(); renderPending(); });
+  }
+
+  let bulkDecryptSelection = null;
+  const canQueueDecrypt = s => ['waiting', 'failed'].includes(s.decrypt);
+
+  async function decryptRemainingSaves() {
+    const st = S.state;
+    const selectionId = st?.selectionId;
+    if (!selectionId || st.localEdit || st.webEdit || !gsPrio() || bulkDecryptSelection === selectionId) return;
+    const files = st.slots.filter(canQueueDecrypt).map(s => s.file);
+    if (!files.length) return;
+    bulkDecryptSelection = selectionId;
+    S.mainKey = ''; renderMain();
+    try {
+      // Each response contains a state snapshot. Submit in order so an older response cannot undo a newer one.
+      for (const file of files) {
+        if (S.state?.selectionId !== selectionId || !gsPrio()) break;
+        await decryptSlot(file);
+      }
+    } finally {
+      if (bulkDecryptSelection === selectionId) bulkDecryptSelection = null;
+      S.mainKey = ''; renderMain(); renderPending();
+    }
   }
 
   // 1.60.1 (Discord #support, flexstore.): a manual save taken out of what this download sends to the PS5 (POST
@@ -5381,7 +5428,19 @@
         <span>${(st.slots || []).some(x => !isAuto(x)) ? 'For edits that stick, pick one of your manual saves under Choose a save below, then make your edits on that one.' : 'For edits that stick, save to a manual slot in the game (pause menu, then Game, then Save), download again and edit that save.'}</span></div>` : '';
     const otherWays = !st.localEdit && onThisComputer() ? `<details class="other-save" data-keep="otherSave" ${S.keep.otherSave ? 'open' : ''}><summary>${ic('chevron-down')}Open another save</summary>${openLocal()}</details>${downloadOut()}` : '';
     const multi = (st.slots || []).length > 1;     // a file opened on its own is the only save: no row to choose from
-    const row = `<div class="saves" role="group" aria-label="Choose a save">${manualFirst(sortedSlots(st)).map(x => `
+    const remaining = st.slots.filter(canQueueDecrypt).length;
+    const bulkBusy = !!st.selectionId && bulkDecryptSelection === st.selectionId;
+    const bulkTip = !remaining && !bulkBusy ? T('No saves left to decrypt.') : gsPrio() ? '' : T(st.garlic?.priority === false
+      ? 'Bulk decryption requires GarlicSaves Priority. You can still decrypt saves individually.'
+      : 'GarlicSaves Priority hasn’t been confirmed. You can still decrypt saves individually.');
+    const row = `<div class="row save-picker-controls">
+        <label>Sort saves <select data-save-sort>${Object.entries(SAVE_SORTS).map(([id, name]) =>
+          `<option value="${id}" ${id === saveSort ? 'selected' : ''}>${name}</option>`).join('')}</select></label>
+        ${st.selectionId && !st.localEdit && !st.webEdit
+          ? `<button type="button" class="btn small quiet" data-act="decrypt-remaining" title="${esc(bulkTip)}" aria-disabled="${!!bulkTip || bulkBusy}"
+              ${bulkBusy ? 'disabled' : ''}>${bulkBusy ? 'Queueing saves…' : 'Decrypt remaining saves'}</button>` : ''}
+      </div>
+      <div class="saves" role="group" aria-label="Choose a save">${sortSavePicker(st.slots, saveSort).map(x => `
         <button class="save" data-act="slot" data-file="${esc(x.file)}" aria-pressed="${x.file === s.file}">
           <span class="k">${pickTag(x)}${slotIdTag(x)}</span>${decInfo(x) && !missionName(x) ? '<span class="t dec-name">name shows once decrypted</span>' : `<span class="t" data-no-i18n>${esc(missionName(x))}</span>`}${noteTag(x, true)}${x.xboxContainer && x.percent != null ? `<span>${nf2.format(x.percent)}%</span>` : ''}${saved(x.savedAt, newest)}${x.modified ? '<span class="m">Edited</span>' : ''}${decState(x)}</button>`).join('')}</div>`;
     // 1.68.0 (data-loss surge): the page opens the Autosave by default, so people who do not see their named save first
@@ -35984,6 +36043,7 @@
     if (a === 'slot') { S.slot = b.dataset.file; if (returnFile) returnTarget = S.slot; S.saveAsk = null; S.reviewOpen = false; S.copyOpen = false; S.copyTo = {}; S.mainKey = ''; decryptSlot(S.slot); renderMain(); renderPending(); return; }
     // the Send your edited file card's own list of saves (sendpick-160): as the save row, the save it replaces opens with it
     if (a === 'return-pick' && returnFile) { S.slot = returnTarget = b.dataset.file; S.saveAsk = null; S.reviewOpen = false; S.copyOpen = false; S.copyTo = {}; S.mainKey = ''; decryptSlot(S.slot); renderMain(); renderPending(); return; }
+    if (a === 'decrypt-remaining') { decryptRemainingSaves(); return; }
     if (a === 'decrypt-slot') { decryptSlot(b.dataset.file); S.mainKey = ''; renderMain(); renderPending(); return; }
     if (a === 'sendto') { S.sendTo = b.dataset.user || null; S.mainKey = ''; renderMain(); return; }
     if (a === 'find-open') { findOpen(); return; }
@@ -37368,6 +37428,13 @@
   });
   document.addEventListener('change', e => {
     const el = e.target;
+    if (el.hasAttribute('data-save-sort') && Object.hasOwn(SAVE_SORTS, el.value)) {
+      saveSort = el.value;
+      try { localStorage.setItem(SAVE_SORT_KEY, saveSort); } catch { /* this page only */ }
+      S.mainKey = ''; renderMain();
+      main.querySelector('[data-save-sort]')?.focus({preventScroll: true});
+      return;
+    }
     if (el.hasAttribute('data-local-folder')) {      // a folder: its save files go up as one zip, to see what it holds
       const files = Array.from(el.files);
       el.value = '';
