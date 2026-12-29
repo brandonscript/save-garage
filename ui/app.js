@@ -580,7 +580,7 @@
     save_remove_unsupported: 'That car has parts Save Garage doesn’t recognise, so it won’t remove it rather than risk the save. Reload the page and try again.',
     save_bad_spot: 'That spot isn’t one a car can go in. Reload the page and try again.',
     save_bad_plate: 'A plate needs 1 to 3 letters or numbers left of the state emblem, and takes up to 3 right of it.',
-    save_plate_too_long: 'A plate takes up to 3 letters or numbers on each side of the state emblem, or 7 or 8 in one row across it.',
+    save_plate_too_long: 'Use up to 3 letters or numbers per side, or enter a single word of 7 or 8 characters. For example, FIREBIRD fills all 8 positions.',
     save_plate_characters: 'A plate takes only the letters A to Z and the numbers 0 to 9.',
     save_plate_ends_blank: 'The last position of a plate can’t be blank, or the game shows the car’s registered plate instead. Type all 8 positions, a space for each blank one.',
     // the Autosave goes back into a fixed 2 MiB file: an edit that makes it bigger than this is refused (app.py)
@@ -17951,7 +17951,7 @@
       ...(sm.parts || []).map(p => `<span class="ga-mod-chip is-part">${esc(p)}</span>`),
       ...(sm.installed || []).map(p => `<span class="ga-mod-chip is-part">${esc(p)}</span>`),
       sm.trunk ? `<span class="ga-mod-chip is-part">${esc(`Trunk ${sm.trunk}`)}</span>` : ''].filter(Boolean).join('');
-    const plate = sm.placeholder ? `<span class="ga-mini-plate is-none" title="${esc(T('The game picks a plate when the car comes out.'))}">No plate saved</span>`
+    const plate = sm.placeholder ? `<span class="ga-mini-plate" data-no-i18n dir="ltr" title="${esc(T(GA_NO_PLATE_HELP.placeholder))}">${GA_NO_PLATE.placeholder}</span>`
       : `<span class="ga-mini-plate" data-no-i18n dir="ltr">${esc(sm.plate || '')}</span>`;
     const app = sm.appName ? `<span class="ga-mod-chip is-name" title="${esc(T('Its name in the phone’s vehicle app'))}">${ic('tag')}<span data-no-i18n>${esc(sm.appName)}</span></span>` : '';
     const facts = `<p class="w3e-fine vsh-facts"><span>${esc(`${nf.format(sm.words || 0)} parts in its record`)}</span> <span aria-hidden="true">·</span> <span>${esc(sm.rows === 1 ? '1 row under the car' : `${nf.format(sm.rows || 0)} rows under the car`)}</span>${x.sent?.note ? ` <span aria-hidden="true">·</span> <span data-no-i18n>${esc(x.sent.note)}</span>` : ''}</p>`;
@@ -19004,6 +19004,7 @@
     if (shownPlate) {
       pills.push(`<span class="ga-mini-plate${plateEdit ? ' is-edited' : ''}"${v.key ? ` id="ga-mp-${esc(v.key)}"` : ''} data-no-i18n dir="ltr" title="${esc(T('License plate'))}">${esc(gaPlateSay(shownPlate))}</span>`);
     } else pills.push(gaNoPlate(v, v.key ? `ga-mp-${esc(v.key)}` : ''));
+    pills.push(gaPlateStatus(v));
     if (v.upgradeEdit && v.key && v.upgrades) {
       const items = G?.upgrades?.items || [];
       const have = v.upgrades.installed || [];
@@ -19376,7 +19377,7 @@
         const activeTag = v.tracked ? `<span class="ga-flag is-active" title="${esc(T('Currently active or last driven in game'))}">Active car</span>` : '';
         const noRecTag = !v.record && v.where !== 'exclusive' ? `<span class="ga-flag" title="${esc(T('Without a parts record the game spawns the car without wheels.'))}">No parts record</span>` : '';
         const topRight = [rm ? '<span class="ga-flag warn">Will be removed</span>' : '', modTag, activeTag].filter(Boolean).join('');
-        const metaChips = [ownerTag, plateTag, noRecTag].filter(Boolean).join('');
+        const metaChips = [ownerTag, plateTag, rm ? '' : gaPlateStatus(v), noRecTag].filter(Boolean).join('');
         const act = !rid ? ''
           : rm ? `<div class="ga-car-acts"><button class="btn small" data-act="ga-rmloose" data-rid="${esc(rid)}" aria-describedby="${lid}-n">${ic('restore')}Keep this car</button></div>`
           : `<div class="ga-car-acts ga3-acts">${geBtn(v.modEdit && v.key ? 'v:' + v.key : 'm:' + m.model, m.label || m.name)}${v.shareable && v.key ? vshMenu(v.key, m.label || m.name) : ''}<button class="btn small quiet ga-danger" data-act="ga-rmloose" data-rid="${esc(rid)}" data-ident="${esc(rid)}" aria-describedby="${lid}-n">${ic('trash')}Remove</button></div>`;
@@ -19503,9 +19504,10 @@
   }
   // the plate as the game lays it out: its 8 positions, the state emblem over the 4th and 5th (a character there is
   // under it, as 1.37.0's NZTEST1 was on the PS5)
+  // Keep occupied cells legible in the editor preview.
   function gaPlatePic(p8) {
     const c = [...String(p8).padEnd(8).slice(0, 8)], cell = ch => `<span class="c">${ch === ' ' ? '' : esc(ch)}</span>`;
-    return `${c.slice(0, 3).map(cell).join('')}<span class="em">${cell(c[3])}${cell(c[4])}<span class="seal" aria-hidden="true"></span></span>${c.slice(5).map(cell).join('')}`;
+    return `${c.slice(0, 3).map(cell).join('')}<span class="em">${cell(c[3])}${cell(c[4])}${c[3] === ' ' && c[4] === ' ' ? '<span class="seal" aria-hidden="true"></span>' : ''}</span>${c.slice(5).map(cell).join('')}`;
   }
   // a plate field: the two halves, the emblem between them, and the plate as the game will show it. A parked car's
   // (garage.py can change it where read() says plateEdit: a car in a garage spot whose record holds its plate) shows its
@@ -19528,15 +19530,17 @@
   const gaPlateErr = id => `<span class="ga-plate-err" id="${id}" role="status" hidden></span>`;
   // a car whose record holds no plate (garage.py plateState): the game's placeholder, or no record yet (1.51.0, NeoK182:
   // "most of my cars didn't even show a plate")
-  const GA_NO_PLATE = {placeholder: 'No plate saved', none: 'No plate yet'};
-  const GA_NO_PLATE_HELP = {placeholder: 'The save holds the game’s placeholder plate (BOB RU) for this car, not a plate of its own. The game picks a plate when the car comes out.',
+  const GA_NO_PLATE = {placeholder: 'BOB  RU', none: 'No plate yet'};
+  const GA_NO_PLATE_HELP = {placeholder: 'The car record contains the placeholder BOB RU. This can appear on the car in the game.',
     none: 'This car has no car record yet, so it has no plate in the save. The game gives it one the first time it comes out.'};
   const gaNoPlateKind = v => v.plateState === 'placeholder' ? 'placeholder' : 'none';
-  const gaNoPlate = (v, id = '') => `<span class="ga-mini-plate is-none"${id ? ` id="${id}"` : ''} title="${esc(T(GA_NO_PLATE_HELP[gaNoPlateKind(v)]))}">${esc(GA_NO_PLATE[gaNoPlateKind(v)])}</span>`;
+  const gaPlateValue = v => v.plate || (v.plateState === 'placeholder' ? GA_NO_PLATE.placeholder : '');
+  const gaSavedHalves = v => v.plateState === 'placeholder' ? {l: 'BOB', r: 'RU'} : gaHalves(v.plate) || {l: '', r: ''};
+  const gaNoPlate = (v, id = '') => `<span class="ga-mini-plate${v.plateState === 'placeholder' ? '' : ' is-none'}"${v.plateState === 'placeholder' ? ' data-no-i18n dir="ltr"' : ''}${id ? ` id="${id}"` : ''} title="${esc(T(GA_NO_PLATE_HELP[gaNoPlateKind(v)]))}">${esc(GA_NO_PLATE[gaNoPlateKind(v)])}</span>`;
   // why a parked car's plate can't be changed here (garage.py _plates' why)
   const GA_PLATE_WHY = {
-    not_parked: 'Save Garage changes the plate of a car in one of your garage spots. This one stands somewhere else, such as a safehouse’s parking, so its plate is left as it is. Park it in a garage spot and save in the game, then you can change it.',
-    no_record: 'This car has no car record yet, so it has no plate in the save. The game gives it one the first time it comes out. Park it in a garage and save in the game, then you can change it.',
+    not_parked: 'Save Garage changes the plate of a car in one of your garage spots. This one stands somewhere else, such as a safehouse’s parking, so its plate is left as it is. To try editing it, park the car inside a garage, save in the game, and reopen that save here.',
+    no_record: 'This car has no car record yet, so it has no plate in the save. The game gives it one the first time it comes out. Take it out, park it inside a garage, and save in the game before checking again.',
     shared: 'Another car shares this car’s record, so Save Garage leaves its plate alone.',
     layout: 'This car’s record isn’t laid out the way the game writes one, so Save Garage leaves its plate alone.',
     called: 'This vehicle is parked as a ScooterBrothers call: its garage spot holds the road car it is called as, and only its record is this vehicle’s. Save Garage can’t change the plate of a called vehicle yet, so it leaves it alone.'};
@@ -19905,6 +19909,11 @@
     else if (el.matches?.('[data-bp-sel]')) { P[el.dataset.bpSel] = el.value; if (el.dataset.bpSel === 'cls') P.plan = null; P.saved = null; gbRefocus(`[data-bp-sel="${el.dataset.bpSel}"]`); }
   });
   document.addEventListener('toggle', e => { if (e.target.matches?.('[data-bp-d]')) { BPS().open = e.target.open; if (e.target.open) bpLoad(false); } }, true);
+  const gaPlateReason = v => GA_PLATE_WHY[v.plateWhy] || (v.record ? GA_PLATE_WHY.layout : GA_PLATE_WHY.no_record);
+  function gaPlateStatus(v) {
+    if (v.plateEdit && v.key && v.spotId) return `<button type="button" class="btn small" data-act="ga-edit-plate" data-spot="${esc(v.spotId)}" data-key="${esc(v.key)}">${esc(T('Edit plate'))}</button>`;
+    return `<span class="ga-mod-chip" title="${esc(T(gaPlateReason(v)))}">${esc(T('Read-only plate'))}</span>`;
+  }
   function gaPlateCtl(file, v, sid) {
     if (!v.plateEdit || !v.key) return '';
     const p = gaDraft(file).plates[v.key], k = esc(v.key), h = p ? gaParsePlate(p.to) : gaHalves(v.plate) || {l: '', r: ''};
@@ -19916,7 +19925,7 @@
     // the stored plate is too short to stay (its last spot is blank): the game shows the car's registered plate instead,
     // so warn until the player sets one that sticks. Clears once they type a new plate.
     // 1.51.0: a placeholder plate or a street-form record can be changed too, not tested on a PS5 yet
-    const untested = v.plateWhy === 'no_plate' ? 'The save holds no plate for this car (the game’s placeholder, BOB RU), so the game picks one when it comes out. Setting a plate here isn’t tested on a PS5 yet.'
+    const untested = v.plateWhy === 'no_plate' ? 'Enter a custom plate to replace BOB RU. Whether this car keeps the new plate after loading on a PS5 is unverified.'
       : v.plateWhy === 'street_record' ? 'The game sometimes saves this car’s plate as its placeholder instead. Changing it isn’t tested on a PS5 yet, and the new plate may not stay.' : '';
     const warn = (untested ? `<p class="note" id="ga-plate-untested-${k}">${untested}</p>` : '') + (v.plateReverts && !p ? `<p class="note warn" id="ga-plate-revert-${k}">This plate ends in a blank, so in game the car keeps its own registered plate instead. A plate typed here ends at the last position and stays, for example “AB CD”.</p>` : '');
     // the error's id goes last: the typing handler finds the error box as the last of them
@@ -20182,7 +20191,7 @@
       secs.push(`<div class="ga-mod-sec"><div class="ga-mod-sec-head"><span class="ga-mod-sec-title">License plate${v.plateTested === false ? ` ${riskTag('experimental')}` : ''}</span>
         <button type="button" class="btn small quiet" id="ga-plate-reset-${k}" data-act="ga-plate-reset" data-key="${k}"${edited ? '' : ' hidden'}>${ic('restore')}Reset</button>${gaExpSaved() && v.plate && !gaIsBlank(g.plates[v.key]?.to) ? `<button type="button" class="btn small quiet" id="ga-plate-blank-${k}" data-act="ga-plate-blank" data-key="${k}" data-from="${esc(v.plate || '')}" title="${esc(T('Clears the plate so the car shows a blank plate in game. Experimental, not tested on a console: the game may show the car’s own registered plate instead. Reset puts it back.'))}">${ic('close')}Clear plate</button>` : ''}</div>
         ${gaPlateCtl(file, v, sid)}</div>`);
-    } else if (v.record) {                        // the plate the record holds, and why it can't be changed here
+    } else {                                      // the plate the record holds, and why it can't be changed here
       secs.push(`<div class="ga-mod-sec"><div class="ga-mod-sec-head"><span class="ga-mod-sec-title">License plate</span><span class="ga-mod-ro">In save</span></div>
         ${v.plate ? `<span class="ga-plate-pv ga-plate-ro" data-no-i18n dir="ltr" title="${esc(T('As the game shows it'))}">${gaPlatePic(v.plate)}</span>` : ''}
         <p class="note">${esc(GA_PLATE_WHY[(v?.callOnly && v.plateWhy === 'layout' ? 'called' : v.plateWhy)] || GA_PLATE_WHY.layout)}</p></div>`);
@@ -20192,7 +20201,6 @@
       secs.push(`<div class="ga-mod-sec"><div class="ga-mod-sec-head"><span class="ga-mod-sec-title">Other installed parts</span><span class="ga-mod-ro">In save</span></div>
         <div class="ga-parts-list">${pills}</div></div>`);
     }
-    if (!secs.length) secs.push(`<p class="note">${esc(T('Save Garage can’t change this car’s plate or upgrades.'))} ${v.record ? '' : esc(T(GA_NO_PLATE_HELP.none))}</p>`);
     secs.push(ga3MoreActs(file, v, o, sid));
     return `<div class="ga-mod-panel" id="${sid}-mod" role="region" aria-labelledby="${sid}-n">${secs.join('')}</div>`;
   }
@@ -28287,7 +28295,14 @@
     if (pv) pv.innerHTML = gaPlatePic(pic == null ? (v ? v.plate || '' : (a && gaStandout(gaIndex(G), a)?.plate) || GA_DONOR) : pic);
     if (v) {                                    // Will be changed, mini plate badge, Reset button and Customize edit count
       const li = box.closest('li'), media = li?.querySelector('.ga-vcard-media');
-      const dirtyCar = !!(g.plates[v.key] || (g.upgrades?.[v.key] || []).length || g.untag?.[v.key] || g.untrack?.[v.key]);
+      const meta = li?.querySelector('.ga-vcard-body .ga-car-meta');
+      if (meta && !problem) {
+        const diff = ga3Diff(s.file, v);
+        const previous = li.querySelector('.ga3-diff');
+        if (previous) previous.outerHTML = diff;
+        else if (diff) meta.insertAdjacentHTML('afterend', diff);
+      }
+      const dirtyCar = !!(ga3CarCount(s.file, v) || g.untag?.[v.key]);
       let badges = media?.querySelector('.ga-vcard-badges');
       if (dirtyCar) {
         if (media && !badges) { badges = document.createElement('div'); badges.className = 'ga-vcard-badges'; media.appendChild(badges); }
@@ -28340,7 +28355,7 @@
     let h = {l: '', r: ''};
     if (el.dataset.gaPickPlate === undefined) {
       const v = (G.vehicles || []).find(x => x.key === el.dataset.gaPlate), p = v && g.plates[v.key];
-      h = p ? gaParsePlate(p.to) : gaHalves(v?.plate) || h;
+      h = p ? gaParsePlate(p.to) : v ? gaSavedHalves(v) : h;
     } else {
       const a = g.add[el.dataset.gaPickPlate];
       if (a?.plate) h = gaParsePlate(a.plate);
@@ -36689,6 +36704,12 @@
           return;
         }
         if (!gaAdd(s.file, b.dataset.id, b.dataset.police === '1', b.dataset.variant || '', b.dataset.pspec === '1')) toast('No free spot. Give a garage under Garages and properties first.'); gaRender(); return;
+      }
+      if (a === 'ga-edit-plate') {
+        S.ga.open[`${s.file}:${b.dataset.spot}`] = true;
+        gaRender();
+        document.getElementById('ga-plate-' + b.dataset.key + '-l')?.focus();
+        return;
       }
       if (a === 'ga-fuel-fill') {               // CONDITION: the "Fill up" affordance sets the fuel level to 100%
         if (!gaExpOn(s.file)) return;
