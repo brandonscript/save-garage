@@ -19158,6 +19158,14 @@
       return {pid, xs, main, head, mainSpots, parkLists, allSpots, planned: xs.some(x => x.planned)};
     });
   }
+  function gaSearchAllGarages() {
+    S.ga.looseFilter = '';
+    if (!S.ga.garageKey) return;
+    S.ga.garageKey = '';
+    main.querySelector('[data-act="ga-gfilter"][aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+    main.querySelector('[data-act="ga-gfilter"][data-key=""]')?.setAttribute('aria-pressed', 'true');
+  }
+
   function gaGarages(s, plan) {
     const G = S.garage[s.file], X = gaIndex(G), g = gaDraft(s.file);
     const groups = gaPropGroups(plan);
@@ -19171,7 +19179,7 @@
     const waitTag = n => n ? `<span class="ga3-wait">${esc(n === 1 ? '1 change waiting' : `${nf.format(n)} changes waiting`)}</span>` : '';
     const thumb = v => { const m = v && X.byId.get(v.model), key = v && gaCarKey(m || {model: v.model}, null, v); if (key) return gaCarImg(key, 'ga3-gcard-pic', ' class="is-render"');
       const x = gaArt(m); return x ? `<img src="art/vehicles/${esc(x[1])}" alt="" loading="lazy" decoding="async">` : ic(m ? gaIcon(m) : 'car'); };
-    const gcard = (key, title, sub, pic, extra = '', cls = '') => `<li><button type="button" class="ga3-gcard${gk === key ? ' is-on' : ''}${cls}" data-act="ga-gfilter" data-key="${esc(key)}" aria-pressed="${gk === key}">
+    const gcard = (key, title, sub, pic, extra = '', cls = '') => `<li><button type="button" class="ga3-gcard${cls}" data-act="ga-gfilter" data-key="${esc(key)}" aria-pressed="${gk === key}">
         <span class="ga3-gcard-pic" aria-hidden="true">${pic}</span><span class="ga3-gcard-txt"><span class="ga3-gcard-t">${title}</span><span class="ga3-gcard-sub">${sub}</span>${extra}</span></button></li>`;
     // GitHub #420: which vehicles stand in it, by name; the picture shows only the first one
     const inside = spots => {
@@ -37485,7 +37493,7 @@
     }
     if (el.dataset.gaMineQ !== undefined) {
       S.ga.mineQ = el.value;
-      if (el.value.trim()) S.ga.garageKey = '';       // GitHub #420: a search looks in every garage, not only the picked one
+      if (el.value.trim()) gaSearchAllGarages();
       clearTimeout(S.gaMT);
       S.gaMT = setTimeout(() => { const m = $('#ga-mine-body'), s = slotOf(S.slot); if (m && s && S.garage[s.file]) { m.innerHTML = gaMineBody(s, gaPlan(s.file)); gaBulletproofMount(m); } }, 120);
     }
