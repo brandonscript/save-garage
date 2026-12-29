@@ -19407,7 +19407,7 @@
               <div class="ga-vcard-title"><span class="nm" id="${lid}-n" data-no-i18n>${esc(m.label || m.name || m.model)}</span>${subLine}${gaM3d(m)}</div>
               ${metaChips ? `<div class="ga-car-meta">${metaChips}</div>` : ''}${rm ? '' : gaTrackerNote(s.file, v) + ga3TrackerFix(s.file, v)}
               ${warn}${act}${rm ? '' : gaLooseMore(s.file, v, rid, lid)}
-              ${warn}${act}${rm ? '' : gaMoveAction(s.file, v, rid, lid)}
+              ${rm ? '' : gaMoveAction(s.file, v, rid, lid)}
             </div>
           </div></li>`;
       }).filter(Boolean).join('')
